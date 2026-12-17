@@ -4,17 +4,7 @@ import 'package:fieldforce_team_lead/field_work_data.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _MemoryStorage extends FieldWorkStorage {
-  String? snapshot;
-
-  @override
-  Future<String?> read() async => snapshot;
-
-  @override
-  Future<void> write(String value) async {
-    snapshot = value;
-  }
-}
+import 'fake_backend.dart';
 
 class _FakeLocation extends FieldLocation {
   _FakeLocation() {
@@ -32,114 +22,175 @@ class _FakeLocation extends FieldLocation {
   Stream<FieldPosition> watch() => updates.stream;
 }
 
-Future<void> _flush() => Future<void>.delayed(Duration.zero);
+Future<void> _settle() =>
+    Future<void>.delayed(const Duration(milliseconds: 20));
+
+Map<String, dynamic> _shift({bool open = true}) => {
+  'id': 41,
+  'check_in_at': DateTime.now().toUtc().toIso8601String(),
+  'check_out_at': open ? null : DateTime.now().toUtc().toIso8601String(),
+  'check_in_location': {
+    'latitude': 17.42,
+    'longitude': 78.45,
+    'accuracy_m': 15,
+    'time': DateTime.now().toUtc().toIso8601String(),
+  },
+  'worked_seconds': 0,
+};
 
 void main() {
-  test('attendance starts location tracking after check-in and stops after check-out', () async {
-    final location = _FakeLocation();
-    final storage = _MemoryStorage();
-    final data = FieldWorkData(location: location, storage: storage);
-    addTearDown(location.updates.close);
+  test(
+    'check-in goes to the server, then live GPS is sent until check-out',
+    () async {
+      final backend = FakeBackend();
+      backend.routes['POST /attendance/check-in'] = (_) {
+        backend.activeShift = _shift();
+        return {'status': 'present'};
+      };
+      backend.routes['POST /attendance/check-out'] = (_) {
+        backend.activeShift = null;
+        return {'status': 'present'};
+      };
+      backend.routes['POST /tracking/location'] = (_) => {
+        'accepted': <String>[],
+      };
+      final location = _FakeLocation();
+      final data = FieldWorkData(backend.api(), location: location);
+      addTearDown(location.updates.close);
+      addTearDown(data.dispose);
+
+      final selfie = Uint8List.fromList([65, 66]);
+      final fix = FieldPosition(17.42, 78.45, 15, DateTime.now());
+
+      data.setForeground(true);
+      await data.ready;
+      expect(data.active, isNull);
+      expect(location.subscriptions, 0);
+      await expectLater(
+        data.recordAttendance(
+          checkout: false,
+          selfie: Uint8List(0),
+          position: fix,
+        ),
+        throwsA(isA<FieldWorkException>()),
+      );
+      expect(backend.calls('POST', '/attendance/check-in'), isEmpty);
+
+      await data.recordAttendance(
+        checkout: false,
+        selfie: selfie,
+        position: fix,
+      );
+      await _settle();
+      final checkIn = backend.calls('POST', '/attendance/check-in').single.body;
+      expect(checkIn, contains('"latitude":17.42'));
+      expect(checkIn, contains('"accuracy_m":15.0'));
+      expect(checkIn, contains('name="selfie"'));
+      expect(data.active?.id, 41);
+      expect(location.subscriptions, 1);
+
+      location.updates.add(FieldPosition(17.43, 78.46, 9, DateTime.now()));
+      await _settle();
+      expect(data.livePosition?.latitude, 17.43);
+      final points = backend.calls('POST', '/tracking/location').single.json;
+      expect((points['points'] as List).single['latitude'], 17.43);
+
+      await data.recordAttendance(
+        checkout: true,
+        selfie: selfie,
+        position: fix,
+      );
+      await _settle();
+      expect(
+        backend.calls('POST', '/attendance/check-out').single.body,
+        contains('"shift_id":41'),
+      );
+      expect(data.active, isNull);
+      expect(location.cancellations, 1);
+    },
+  );
+
+  test('a server refusal is shown and the shift stays as it was', () async {
+    final backend = FakeBackend();
+    backend.failures['POST /attendance/check-in'] = (
+      422,
+      {'detail': 'GPS accuracy is too low.', 'code': 'LOCATION_INACCURATE'},
+    );
+    final data = FieldWorkData(backend.api(), location: _FakeLocation());
     addTearDown(data.dispose);
-
-    final selfie = Uint8List.fromList([1]);
-    final fix = FieldPosition(17.42, 78.45, 15, DateTime.now());
-
-    data.setForeground(true);
     await data.ready;
-    expect(location.subscriptions, 0);
     await expectLater(
       data.recordAttendance(
         checkout: false,
-        demoMatch: true,
-        selfie: Uint8List(0),
-        position: fix,
+        selfie: Uint8List.fromList([65]),
+        position: FieldPosition(17.42, 78.45, 500, DateTime.now()),
       ),
-      throwsA(isA<FieldWorkException>()),
-    );
-    expect(data.active, isNull);
-
-    await data.recordAttendance(
-      checkout: false,
-      demoMatch: true,
-      selfie: selfie,
-      position: fix,
-    );
-    expect(data.active!.checkIn, fix);
-    expect(location.subscriptions, 1);
-    location.updates.add(fix);
-    await _flush();
-    expect(data.livePosition, fix);
-
-    data.setForeground(false);
-    expect(location.cancellations, 1);
-    expect(data.livePosition, isNull);
-    data.setForeground(true);
-    await _flush();
-    expect(location.subscriptions, 2);
-
-    await expectLater(
-      data.recordAttendance(
-        checkout: false,
-        demoMatch: true,
-        selfie: selfie,
-        position: fix,
-      ),
-      throwsA(isA<FieldWorkException>()),
-    );
-    await data.recordAttendance(
-      checkout: true,
-      demoMatch: true,
-      selfie: selfie,
-      position: fix,
-    );
-    expect(location.cancellations, 2);
-    expect(data.active, isNull);
-
-    final restored = FieldWorkData(storage: storage);
-    addTearDown(restored.dispose);
-    await restored.ready;
-    expect(restored.shifts.single.checkOut!.coordinates, fix.coordinates);
-    expect(restored.shifts.single.isOpen, isFalse);
-  });
-
-  test('field visits require a fresh fix and retain record details across sessions', () async {
-    final storage = _MemoryStorage();
-    final data = FieldWorkData(storage: storage);
-    addTearDown(data.dispose);
-    final selfie = Uint8List.fromList([1]);
-    final now = DateTime.now();
-
-    await expectLater(
-      data.recordVisit(
-        outlet: 'Retailer',
-        type: 'Follow-up',
-        details: 'Payment discussion',
-        selfie: selfie,
-        position: FieldPosition(
-          17.42,
-          78.45,
-          15,
-          now.subtract(const Duration(minutes: 3)),
+      throwsA(
+        isA<FieldWorkException>().having(
+          (e) => e.message,
+          'message',
+          'GPS accuracy is too low.',
         ),
       ),
-      throwsA(isA<FieldWorkException>()),
     );
-    expect(data.visits, isEmpty);
-
-    await data.recordVisit(
-      outlet: 'Retailer',
-      type: 'Follow-up',
-      details: 'Payment discussion',
-      selfie: selfie,
-      position: FieldPosition(17.42, 78.45, 15, now),
-    );
-    expect(data.visits.single.selfie, selfie);
-
-    final restored = FieldWorkData(storage: storage);
-    addTearDown(restored.dispose);
-    await restored.ready;
-    expect(restored.visits.single.details, 'Payment discussion');
-    expect(restored.visits.single.selfie, isNull);
+    expect(data.active, isNull);
   });
+
+  test(
+    'field visits need a fresh fix and are submitted with the selfie',
+    () async {
+      final backend = FakeBackend();
+      backend.routes['POST /visits'] = (_) {
+        backend.myVisits = [
+          {
+            'id': 'FV-9',
+            'outlet_name': 'Green Mart',
+            'purpose': 'Follow-up',
+            'notes': 'Checked shelves.',
+            'created_at': DateTime.now().toUtc().toIso8601String(),
+            'status': 'pending',
+            'photos': [
+              {'url': 'http://test/files/visit-photo/9'},
+            ],
+          },
+        ];
+        return backend.myVisits.first;
+      };
+      final data = FieldWorkData(backend.api(), location: _FakeLocation());
+      addTearDown(data.dispose);
+      await data.ready;
+      final selfie = Uint8List.fromList([65]);
+
+      await expectLater(
+        data.recordVisit(
+          outlet: 'Green Mart',
+          type: 'Follow-up',
+          details: 'Checked shelves.',
+          selfie: selfie,
+          position: FieldPosition(
+            17.4,
+            78.4,
+            8,
+            DateTime.now().subtract(const Duration(minutes: 3)),
+          ),
+        ),
+        throwsA(isA<FieldWorkException>()),
+      );
+      expect(backend.calls('POST', '/visits'), isEmpty);
+
+      await data.recordVisit(
+        outlet: ' Green Mart ',
+        type: 'Follow-up',
+        details: ' Checked shelves. ',
+        selfie: selfie,
+        position: FieldPosition(17.4, 78.4, 8, DateTime.now()),
+      );
+      final sent = backend.calls('POST', '/visits').single.body;
+      expect(sent, contains('"outlet_name":"Green Mart"'));
+      expect(sent, contains('"submit":true'));
+      expect(sent, contains('name="photos"'));
+      expect(data.visits.single.id, 'FV-9');
+      expect(data.visits.single.photoUrl, isNotNull);
+    },
+  );
 }

@@ -1,9 +1,9 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+
+import 'api.dart';
 
 class FieldPosition {
   const FieldPosition(this.latitude, this.longitude, this.accuracy, this.at);
@@ -14,12 +14,18 @@ class FieldPosition {
     position.accuracy,
     position.timestamp.toLocal(),
   );
-  factory FieldPosition.fromJson(Map<String, dynamic> json) => FieldPosition(
-    (json['latitude'] as num).toDouble(),
-    (json['longitude'] as num).toDouble(),
-    (json['accuracy'] as num).toDouble(),
-    DateTime.parse(json['at'] as String).toLocal(),
-  );
+
+  /// The server's location shape: latitude, longitude, accuracy_m, time.
+  static FieldPosition? fromServer(Object? json) {
+    if (json is! Map<String, dynamic>) return null;
+    final at = json['time'] ?? json['captured_at'];
+    return FieldPosition(
+      (json['latitude'] as num).toDouble(),
+      (json['longitude'] as num).toDouble(),
+      (json['accuracy_m'] as num?)?.toDouble() ?? 0,
+      at is String ? DateTime.parse(at).toLocal() : DateTime.now(),
+    );
+  }
 
   final double latitude, longitude, accuracy;
   final DateTime at;
@@ -30,11 +36,11 @@ class FieldPosition {
   bool get isFresh =>
       DateTime.now().difference(at).abs() <= const Duration(minutes: 2);
 
-  Map<String, Object> toJson() => {
+  Map<String, Object> toServer() => {
     'latitude': latitude,
     'longitude': longitude,
-    'accuracy': accuracy,
-    'at': at.toIso8601String(),
+    'accuracy_m': accuracy,
+    'captured_at': at.toUtc().toIso8601String(),
   };
 }
 
@@ -83,6 +89,7 @@ class FieldWorkException implements Exception {
 
 String locationError(Object error) => switch (error) {
   FieldWorkException(:final message) => message,
+  ApiException(:final message) => message,
   PermissionDeniedException() =>
     'Allow location access for FieldForce and retry.',
   LocationServiceDisabledException() => 'Turn on Location Services and retry.',
@@ -94,154 +101,154 @@ String locationError(Object error) => switch (error) {
 class ShiftRecord {
   const ShiftRecord({
     required this.started,
-    required this.checkIn,
+    this.checkIn,
     this.ended,
-    this.checkOut,
+    this.status,
+    this.worked,
+    this.id,
   });
 
-  factory ShiftRecord.fromJson(Map<String, dynamic> json) {
-    final ended = json['ended'] as String?;
-    final checkout = json['checkOut'] as Map<String, dynamic>?;
+  /// From GET /attendance/active (a shift) or a /attendance/my-history day.
+  factory ShiftRecord.fromServer(Map<String, dynamic> json) {
+    final ended = json['check_out_at'] ?? json['check_out'];
+    final seconds = (json['worked_seconds'] as num?)?.toInt();
     return ShiftRecord(
-      started: DateTime.parse(json['started'] as String).toLocal(),
-      checkIn: FieldPosition.fromJson(json['checkIn'] as Map<String, dynamic>),
-      ended: ended == null ? null : DateTime.parse(ended).toLocal(),
-      checkOut: checkout == null ? null : FieldPosition.fromJson(checkout),
+      id: json['id'] as int?,
+      started: DateTime.parse(
+        (json['check_in_at'] ?? json['check_in']) as String,
+      ).toLocal(),
+      ended: ended is String ? DateTime.parse(ended).toLocal() : null,
+      checkIn: FieldPosition.fromServer(
+        json['check_in_location'] ?? json['geo'],
+      ),
+      status: (json['attendance_status'] ?? json['status']) as String?,
+      worked: seconds == null ? null : Duration(seconds: seconds),
     );
   }
 
+  final int? id;
   final DateTime started;
   final DateTime? ended;
-  final FieldPosition checkIn;
-  final FieldPosition? checkOut;
+  final FieldPosition? checkIn;
+  final String? status;
+  final Duration? worked;
 
   bool get isOpen => ended == null;
-  Duration get duration => (ended ?? DateTime.now()).difference(started);
-
-  Map<String, Object?> toJson() => {
-    'started': started.toIso8601String(),
-    'ended': ended?.toIso8601String(),
-    'checkIn': checkIn.toJson(),
-    'checkOut': checkOut?.toJson(),
-  };
+  Duration get duration =>
+      worked ?? (ended ?? DateTime.now()).difference(started);
 }
 
 class LeadVisit {
   const LeadVisit({
+    required this.id,
     required this.outlet,
     required this.type,
     required this.details,
     required this.savedAt,
-    required this.position,
-    this.selfie,
+    required this.status,
+    this.position,
+    this.photoUrl,
   });
 
-  factory LeadVisit.fromJson(Map<String, dynamic> json) => LeadVisit(
-    outlet: json['outlet'] as String,
-    type: json['type'] as String,
-    details: json['details'] as String,
-    savedAt: DateTime.parse(json['savedAt'] as String).toLocal(),
-    position: FieldPosition.fromJson(json['position'] as Map<String, dynamic>),
-  );
-
-  final String outlet, type, details;
-  final DateTime savedAt;
-  final FieldPosition position;
-  final Uint8List? selfie;
-
-  Map<String, Object> toJson() => {
-    'outlet': outlet,
-    'type': type,
-    'details': details,
-    'savedAt': savedAt.toIso8601String(),
-    'position': position.toJson(),
-  };
-}
-
-class FieldWorkStorage {
-  const FieldWorkStorage();
-  static const _key = 'fieldforce.team_lead.TL-2041.field_work.v1';
-
-  Future<String?> read() async => SharedPreferencesAsync().getString(_key);
-  Future<void> write(String value) async =>
-      SharedPreferencesAsync().setString(_key, value);
-}
-
-class FieldWorkData extends ChangeNotifier {
-  FieldWorkData({
-    this.location = const FieldLocation(),
-    this.storage = const FieldWorkStorage(),
-  }) {
-    ready = _load();
+  factory LeadVisit.fromServer(Map<String, dynamic> json) {
+    final photos = json['photos'] as List<dynamic>? ?? const [];
+    return LeadVisit(
+      id: json['id'] as String,
+      outlet: json['outlet_name'] as String? ?? '',
+      type: json['purpose'] as String? ?? '',
+      details: json['notes'] as String? ?? '',
+      savedAt: DateTime.parse(json['created_at'] as String).toLocal(),
+      status: json['status'] as String? ?? 'pending',
+      position: FieldPosition.fromServer(json['geo']),
+      photoUrl: photos.isEmpty
+          ? null
+          : (photos.first as Map<String, dynamic>)['url'] as String?,
+    );
   }
 
+  final String id, outlet, type, details, status;
+  final DateTime savedAt;
+  final FieldPosition? position;
+  final String? photoUrl;
+}
+
+/// The Team Lead's own shift, live GPS and visits, kept on the server.
+class FieldWorkData extends ChangeNotifier {
+  FieldWorkData(this.api, {this.location = const FieldLocation()}) {
+    ready = load();
+  }
+
+  final Api api;
   final FieldLocation location;
-  final FieldWorkStorage storage;
-  final _shifts = <ShiftRecord>[];
-  final _visits = <LeadVisit>[];
-  late final Future<void> ready;
+  static const sendEvery = Duration(seconds: 30);
+
+  List<ShiftRecord> _shifts = [];
+  List<LeadVisit> _visits = [];
+  ShiftRecord? _active;
+  late Future<void> ready;
 
   bool loading = true;
-  bool storageAvailable = true;
+  String? loadError;
   bool _disposed = false;
   bool _foreground = false;
   int _watchRequest = 0;
-  Future<void> _writes = Future.value();
   Future<void> _cancellation = Future.value();
   StreamSubscription<FieldPosition>? _watch;
   FieldPosition? livePosition;
   String? trackingError;
+  final _queue = <Map<String, Object>>[];
+  DateTime? _lastSent;
+  bool _sending = false;
 
-  List<ShiftRecord> get shifts => List.unmodifiable(_shifts.reversed);
-  List<LeadVisit> get visits => List.unmodifiable(_visits.reversed);
-  ShiftRecord? get active =>
-      _shifts.lastOrNull?.isOpen == true ? _shifts.last : null;
+  /// Newest first.
+  List<ShiftRecord> get shifts => List.unmodifiable(_shifts);
+  List<LeadVisit> get visits => List.unmodifiable(_visits);
+  ShiftRecord? get active => _active;
   bool get tracking => _watch != null && trackingError == null;
 
   void _changed() {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> _load() async {
+  Future<void> load() async {
+    loadError = null;
     try {
-      final stored = await storage.read();
-      if (stored != null && !_disposed) {
-        final json = jsonDecode(stored) as Map<String, dynamic>;
-        final shifts = (json['shifts'] as List<dynamic>)
-            .map((item) => ShiftRecord.fromJson(item as Map<String, dynamic>))
-            .toList();
-        final visits = (json['visits'] as List<dynamic>)
-            .map((item) => LeadVisit.fromJson(item as Map<String, dynamic>))
-            .toList();
-        _shifts.addAll(shifts);
-        _visits.addAll(visits);
-      }
-    } on Object {
-      storageAvailable = false;
+      final from = DateTime.now().subtract(const Duration(days: 92));
+      final results = await Future.wait([
+        api.get('/attendance/active'),
+        api.get('/attendance/my-history', {
+          'from':
+              '${from.year}-${from.month.toString().padLeft(2, '0')}-${from.day.toString().padLeft(2, '0')}',
+        }),
+        api.get('/visits', {'scope': 'mine', 'limit': 100}),
+      ]);
+      if (_disposed) return;
+      final active = (results[0] as Map<String, dynamic>)['shift'];
+      _active = active is Map<String, dynamic>
+          ? ShiftRecord.fromServer(active)
+          : null;
+      final days =
+          (results[1] as Map<String, dynamic>)['items'] as List<dynamic>;
+      _shifts = [
+        for (final day in days.reversed)
+          if ((day as Map<String, dynamic>)['check_in'] != null)
+            ShiftRecord.fromServer(day),
+      ];
+      _visits = [
+        for (final v in results[2] as List<dynamic>)
+          LeadVisit.fromServer(v as Map<String, dynamic>),
+      ];
+    } on ApiException catch (e) {
+      loadError = e.message;
     } finally {
       loading = false;
       _changed();
-      if (!_disposed && _foreground && active != null) {
+      if (!_disposed && _foreground && _active != null) {
         unawaited(_startTracking());
+      } else if (_active == null) {
+        _stopTracking();
       }
     }
-  }
-
-  Future<void> _save() {
-    final snapshot = jsonEncode({
-      'shifts': _shifts.map((record) => record.toJson()).toList(),
-      'visits': _visits.map((visit) => visit.toJson()).toList(),
-    });
-    _writes = _writes.then((_) async {
-      try {
-        await storage.write(snapshot);
-        storageAvailable = true;
-      } on Object {
-        storageAvailable = false;
-      }
-      _changed();
-    });
-    return _writes;
   }
 
   void setForeground(bool foreground) {
@@ -250,6 +257,7 @@ class FieldWorkData extends ChangeNotifier {
     if (foreground) {
       if (active != null) unawaited(_startTracking());
     } else {
+      unawaited(_flush(force: true));
       _stopTracking();
     }
     _changed();
@@ -280,6 +288,12 @@ class FieldWorkData extends ChangeNotifier {
           if (_disposed || request != _watchRequest) return;
           livePosition = fix;
           trackingError = null;
+          _queue.add({
+            'client_event_id':
+                '${_active?.id ?? 0}-${fix.at.toUtc().millisecondsSinceEpoch}',
+            ...fix.toServer(),
+          });
+          unawaited(_flush());
           _changed();
         },
         onError: (Object error) {
@@ -303,50 +317,66 @@ class FieldWorkData extends ChangeNotifier {
     }
   }
 
+  /// Sends queued GPS points, at most every [sendEvery] unless [force].
+  Future<void> _flush({bool force = false}) async {
+    if (_sending || _queue.isEmpty || _active == null) return;
+    final last = _lastSent;
+    if (!force && last != null && DateTime.now().difference(last) < sendEvery)
+      return;
+    _sending = true;
+    final batch = List.of(_queue.take(500));
+    try {
+      await api.post('/tracking/location', {'points': batch});
+      _queue.removeRange(0, batch.length);
+      _lastSent = DateTime.now();
+    } on ApiException catch (e) {
+      if (e.code == 'NO_ACTIVE_SHIFT') {
+        _queue.clear();
+        unawaited(load());
+      }
+      // Otherwise keep the points and try again with the next fix.
+    } finally {
+      _sending = false;
+    }
+  }
+
   void retryTracking() {
     _stopTracking();
     unawaited(_startTracking());
   }
 
-  /// A completed evidence step requires a freshly captured selfie and location.
+  /// Checks in or out with a fresh selfie and location. The server checks
+  /// the face and saves the shift.
   Future<void> recordAttendance({
     required bool checkout,
-    required bool demoMatch,
     required Uint8List selfie,
     required FieldPosition position,
   }) async {
     await ready;
     if (_disposed) return;
     _validateEvidence(selfie, position);
-    if (!demoMatch) {
-      throw const FieldWorkException(
-        'Complete the demo face check before saving attendance.',
-      );
-    }
     final shift = active;
-    final now = DateTime.now();
-    if (checkout && shift != null) {
-      _shifts[_shifts.length - 1] = ShiftRecord(
-        started: shift.started,
-        checkIn: shift.checkIn,
-        ended: now,
-        checkOut: position,
-      );
-      _stopTracking();
-    } else if (!checkout && shift == null) {
-      _shifts.add(ShiftRecord(started: now, checkIn: position));
-      unawaited(_startTracking());
-    } else {
-      throw FieldWorkException(
-        checkout
-            ? 'You are already checked out.'
-            : 'You are already checked in.',
-      );
+    if (checkout && shift == null) {
+      throw const FieldWorkException('You are already checked out.');
     }
-    _changed();
-    await _save();
+    if (!checkout && shift != null) {
+      throw const FieldWorkException('You are already checked in.');
+    }
+    try {
+      if (checkout) await _flush(force: true);
+      await api.upload(
+        checkout ? '/attendance/check-out' : '/attendance/check-in',
+        data: {'geo': position.toServer(), 'shift_id': ?shift?.id},
+        files: [UploadFile('selfie', selfie, 'selfie.jpg')],
+      );
+    } on ApiException catch (e) {
+      throw FieldWorkException(e.message);
+    }
+    if (checkout) _stopTracking();
+    await load();
   }
 
+  /// Sends a field visit for approval, with the selfie as its photo.
   Future<void> recordVisit({
     required String outlet,
     required String type,
@@ -362,18 +392,22 @@ class FieldWorkData extends ChangeNotifier {
         'Enter the customer or outlet and the visit details.',
       );
     }
-    _visits.add(
-      LeadVisit(
-        outlet: outlet.trim(),
-        type: type,
-        details: details.trim(),
-        savedAt: DateTime.now(),
-        position: position,
-        selfie: selfie,
-      ),
-    );
-    _changed();
-    await _save();
+    try {
+      await api.upload(
+        '/visits',
+        data: {
+          'outlet_name': outlet.trim(),
+          'purpose': type,
+          'notes': details.trim(),
+          'geo': position.toServer(),
+          'submit': true,
+        },
+        files: [UploadFile('photos', selfie, 'visit-selfie.jpg')],
+      );
+    } on ApiException catch (e) {
+      throw FieldWorkException(e.message);
+    }
+    await load();
   }
 
   void _validateEvidence(Uint8List selfie, FieldPosition position) {

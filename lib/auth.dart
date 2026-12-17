@@ -1,11 +1,20 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'api.dart';
 import 'face_camera.dart';
 import 'ui.dart';
 
 class LoginPage extends StatefulWidget {
-  const LoginPage({super.key, required this.app});
+  const LoginPage({
+    super.key,
+    required this.api,
+    required this.app,
+    this.notice,
+  });
+  final Api api;
   final Widget Function() app;
+  final String? notice;
 
   @override
   State<LoginPage> createState() => _LoginPageState();
@@ -13,12 +22,43 @@ class LoginPage extends StatefulWidget {
 
 class _LoginPageState extends State<LoginPage> {
   final _form = GlobalKey<FormState>();
+  final _code = TextEditingController();
+  final _password = TextEditingController();
   bool _showPassword = false;
+  bool _busy = false;
+  late String? _error = widget.notice;
 
-  void _continue() {
-    if (!_form.currentState!.validate()) return;
+  @override
+  void dispose() {
+    _code.dispose();
+    _password.dispose();
+    super.dispose();
+  }
+
+  Future<void> _continue() async {
+    if (_busy || !_form.currentState!.validate()) return;
     FocusScope.of(context).unfocus();
-    openPage<void>(context, FaceVerificationPage(app: widget.app));
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final token = await widget.api.login(_code.text, _password.text);
+      if (!mounted) return;
+      _password.clear();
+      await openPage<void>(
+        context,
+        FaceVerificationPage(
+          api: widget.api,
+          loginToken: token,
+          app: widget.app,
+        ),
+      );
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
@@ -51,7 +91,7 @@ class _LoginPageState extends State<LoginPage> {
                   const SizedBox(height: 12),
                   title('FieldForce', size: 30),
                   const SizedBox(height: 5),
-                  const Caption('Team Lead frontend preview', color: textMain),
+                  const Caption('Team Lead', color: textMain),
                 ],
               ),
             ),
@@ -75,10 +115,16 @@ class _LoginPageState extends State<LoginPage> {
                   ),
                   const SizedBox(height: 16),
                   TextFormField(
+                    controller: _code,
                     textInputAction: TextInputAction.next,
+                    autocorrect: false,
+                    autofillHints: const [AutofillHints.username],
+                    inputFormatters: [
+                      FilteringTextInputFormatter.deny(RegExp(r'\s')),
+                    ],
                     decoration: const InputDecoration(
                       labelText: 'Team Lead ID',
-                      hintText: 'e.g. TL-DEMO-001',
+                      hintText: 'e.g. TL-2041',
                     ),
                     validator: (value) => (value?.trim().isEmpty ?? true)
                         ? 'Enter a Team Lead ID.'
@@ -86,14 +132,18 @@ class _LoginPageState extends State<LoginPage> {
                   ),
                   const SizedBox(height: 14),
                   TextFormField(
+                    controller: _password,
                     obscureText: !_showPassword,
+                    autofillHints: const [AutofillHints.password],
+                    validator: (value) => (value?.isEmpty ?? true)
+                        ? 'Enter your password.'
+                        : null,
                     autocorrect: false,
                     enableSuggestions: false,
                     textInputAction: TextInputAction.done,
                     onFieldSubmitted: (_) => _continue(),
                     decoration: InputDecoration(
-                      labelText: 'Password (optional)',
-                      hintText: 'Leave blank or use test text',
+                      labelText: 'Password',
                       suffixIcon: IconButton(
                         tooltip: _showPassword
                             ? 'Hide password'
@@ -109,13 +159,23 @@ class _LoginPageState extends State<LoginPage> {
                     ),
                   ),
                   const SizedBox(height: 16),
-                  primary('Continue to face check', _continue),
+                  if (_error case final error?) ...[
+                    Semantics(
+                      liveRegion: true,
+                      child: Caption(error, color: salmon, bold: true),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  primary(
+                    _busy ? 'Checking…' : 'Continue to face check',
+                    _busy ? null : _continue,
+                  ),
                   const SizedBox(height: 16),
                   const Panel(
                     color: background,
                     child: Note(
-                      'Use any fake Team Lead ID, such as TL-DEMO-001. '
-                      'Real credentials will be managed by the backend team.',
+                      'Sign in with the Team Lead ID and password from your admin. '
+                      'Forgot your password? Ask your admin to reset it.',
                       icon: Icons.info_outline,
                     ),
                   ),
@@ -131,7 +191,7 @@ class _LoginPageState extends State<LoginPage> {
       child: Padding(
         padding: EdgeInsets.all(12),
         child: Text(
-          'v1.0 · Team Lead frontend preview',
+          'v1.1 · FieldForce Team Lead',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 11, color: muted),
         ),
@@ -161,10 +221,17 @@ class _Step extends StatelessWidget {
   );
 }
 
-enum _FaceState { ready, matched, failed }
+enum _FaceState { ready, checking, failed }
 
 class FaceVerificationPage extends StatefulWidget {
-  const FaceVerificationPage({super.key, required this.app});
+  const FaceVerificationPage({
+    super.key,
+    required this.api,
+    required this.loginToken,
+    required this.app,
+  });
+  final Api api;
+  final String loginToken;
   final Widget Function() app;
   @override
   State<FaceVerificationPage> createState() => _FaceVerificationPageState();
@@ -172,16 +239,56 @@ class FaceVerificationPage extends StatefulWidget {
 
 class _FaceVerificationPageState extends State<FaceVerificationPage> {
   _FaceState _state = _FaceState.ready;
+  Uint8List? _selfie;
+  String? _error;
+  int _camera = 0;
+
+  Future<void> _verify() async {
+    final selfie = _selfie;
+    if (selfie == null || _state == _FaceState.checking) return;
+    setState(() {
+      _state = _FaceState.checking;
+      _error = null;
+    });
+    try {
+      final matched = await widget.api.verifyFace(widget.loginToken, selfie);
+      if (!mounted) return;
+      if (matched) {
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute<void>(builder: (_) => widget.app()),
+          (_) => false,
+        );
+        return;
+      }
+      setState(() {
+        _state = _FaceState.failed;
+        _error = 'Face not matched. Only the registered employee can sign in.';
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.status == 401) {
+        // The face-check token expired or was used: start again.
+        Navigator.of(context).pop();
+        notify(context, e.message);
+        return;
+      }
+      setState(() {
+        _state = _FaceState.failed;
+        _error = e.message;
+      });
+    }
+  }
+
+  void _retake() => setState(() {
+    _state = _FaceState.ready;
+    _selfie = null;
+    _error = null;
+    _camera++;
+  });
 
   @override
   Widget build(BuildContext context) {
-    final matched = _state == _FaceState.matched;
-    final failed = _state == _FaceState.failed;
-    final message = matched
-        ? 'Face matched'
-        : failed
-        ? 'Face not matched'
-        : 'Look at the camera';
+    final checking = _state == _FaceState.checking;
     return Scaffold(
       backgroundColor: surface,
       appBar: pageBar(
@@ -194,124 +301,68 @@ class _FaceVerificationPageState extends State<FaceVerificationPage> {
           Center(
             child: Column(
               children: [
-                title(message, size: 19),
+                title(
+                  checking
+                      ? 'Checking your face…'
+                      : _state == _FaceState.failed
+                      ? 'Face not verified'
+                      : 'Look at the camera',
+                  size: 19,
+                ),
                 const SizedBox(height: 5),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 14),
                   child: Text(
-                    matched
-                        ? 'Welcome, Priya Sharma.'
-                        : failed
-                        ? 'Only the registered employee can sign in.'
-                        : 'Keep your face inside the circle, in good light.\nRemove mask, cap or sunglasses.',
+                    'Keep your face inside the circle, in good light.\nRemove mask, cap or sunglasses.',
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: muted,
-                      fontSize: 13,
-                      height: 1.45,
-                    ),
+                    style: TextStyle(color: muted, fontSize: 13, height: 1.45),
                   ),
                 ),
               ],
             ),
           ),
-          if (_state == _FaceState.ready)
-            const FaceCamera()
-          else
-            FaceFrame(
-              borderColor: matched ? green : salmon,
-              child: const Icon(Icons.face_outlined, size: 92, color: muted),
+          FaceCamera(
+            key: ValueKey(_camera),
+            onPhotoChanged: (photo) => setState(() {
+              _selfie = photo;
+              _error = null;
+              if (_state == _FaceState.failed) _state = _FaceState.ready;
+            }),
+            capturedLabel: 'Selfie ready to send for verification.',
+          ),
+          if (_error case final error?)
+            Semantics(
+              liveRegion: true,
+              child: Caption(error, color: salmon, bold: true),
             ),
-          const Caption('Simulated verification checks'),
-          Panel(
+          const Panel(
             color: background,
             child: Column(
               children: [
-                _FaceCheck(
-                  'Liveness (blink + head turn)',
-                  matched || failed ? 'Passed' : 'Pending',
-                ),
-                _FaceCheck(
-                  'Match with HR-enrolled photo',
-                  matched
-                      ? 'Passed'
-                      : failed
-                      ? 'Failed'
-                      : 'Pending',
-                ),
-                _FaceCheck(
-                  'Registered device TL-2041',
-                  matched || failed ? 'Passed' : 'Pending',
-                ),
-                _FaceCheck('Role: Team Lead', matched ? 'Passed' : 'Pending'),
+                _FaceCheck('Match with HR-enrolled photo', 'On server'),
+                _FaceCheck('Role: Team Lead', 'On server'),
               ],
             ),
           ),
-          if (matched)
-            const Panel(
-              color: background,
-              child: Row(
-                children: [
-                  Initials('PS'),
-                  SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Team Lead',
-                          style: TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        Caption('Hyderabad West · 6 employees'),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
         ],
       ),
       bottomNavigationBar: ActionBar(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (matched)
-              primary('Open Team Lead app', () {
-                Navigator.of(context).pushAndRemoveUntil(
-                  MaterialPageRoute<void>(builder: (_) => widget.app()),
-                  (_) => false,
-                );
-              })
-            else if (failed)
+            if (_state == _FaceState.failed)
+              primary('Retake selfie', _retake)
+            else
               primary(
-                'Try again',
-                () => setState(() => _state = _FaceState.ready),
-              )
-            else ...[
-              Wrap(
-                alignment: WrapAlignment.center,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                children: [
-                  const Caption('Prototype demo'),
-                  OutlinedButton(
-                    onPressed: () =>
-                        setState(() => _state = _FaceState.matched),
-                    child: const Text('Match'),
-                  ),
-                  OutlinedButton(
-                    onPressed: () => setState(() => _state = _FaceState.failed),
-                    child: const Text('No match'),
-                  ),
-                ],
+                checking ? 'Verifying…' : 'Verify and sign in',
+                _selfie == null || checking ? null : _verify,
               ),
-              const SizedBox(height: 4),
-              const Text(
-                'The photo stays on this screen. Match and No match simulate verification.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11, color: muted),
-              ),
-            ],
+            const SizedBox(height: 4),
+            const Text(
+              'Your selfie is sent securely to verify your identity.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11, color: muted),
+            ),
           ],
         ),
       ),
@@ -326,11 +377,12 @@ class _FaceCheck extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = switch (state) {
       'Passed' => green,
+      'On server' => lightBlue,
       'Failed' => salmon,
       _ => muted,
     };
     final icon = switch (state) {
-      'Passed' => Icons.check_circle_outline,
+      'Passed' || 'On server' => Icons.check_circle_outline,
       'Failed' => Icons.cancel_outlined,
       _ => Icons.circle_outlined,
     };

@@ -11,38 +11,52 @@ A Flutter and Dart frontend based on all 23 states in the Team Lead prototype PD
 
 ## 1. Open and run on Windows
 
-1. Extract the ZIP.
-2. Open the **fieldforce_team_lead** folder in VS Code. Select the folder that contains **pubspec.yaml**.
-3. Open a new VS Code terminal in that folder and run:
+This app works with the shared **METS backend** (FastAPI + PostgreSQL). Start the backend first; by default it listens on `http://localhost:8000`.
 
 ```powershell
-flutter --version
 flutter pub get
-flutter run -d chrome
+flutter run -d chrome --dart-define=API_BASE_URL=http://localhost:8000/api/v1
 ```
 
-Use Flutter **3.50.1 or later** and Dart **3.14 or later** in the same major version. If an existing terminal does not recognise `flutter`, close it and open a new one.
+`API_BASE_URL` must end in `/api/v1`. Without it the app uses `http://localhost:8000/api/v1`. For a phone or a deployed build, pass the server's HTTPS address, for example `--dart-define=API_BASE_URL=https://api.example.com/api/v1`. An Android emulator reaches your computer at `http://10.0.2.2:8000/api/v1`.
 
-**Sign in** with any test Team Lead ID, such as `TL-DEMO-001`. Leave the password blank or enter test text. Select **Continue to face check**. Choose **Match** or **No match** to simulate the verification result. The backend team will define real Team Lead IDs and passwords.
+Use Flutter **3.50.1 or later** and Dart **3.14 or later**.
 
-For an Android device or emulator, install and configure the Android SDK first. Then run `flutter doctor`, `flutter devices`, and `flutter run -d <device-id>`. The included Android runner can also build an APK with `flutter build apk` after the Android toolchain is ready. For web deployment, run `flutter build web` to generate `build/web`.
+**Sign in** with a Team Lead ID and password created by an admin in the Admin dashboard. On the demo database, `TL-2041` uses the demo password listed in the backend's `app/seed.py`; change it before real use. Then capture a selfie: the server checks it and starts the session. Only Team Lead accounts can use this app.
+
+The session is saved on the device, so reopening the app signs you in again until you log out or the session expires.
+
+For Android: `flutter build apk --dart-define=API_BASE_URL=https://your-server/api/v1`. For web: `flutter build web --dart-define=API_BASE_URL=...` and serve `build/web`.
 
 ## 2. Project files and code flow
 
 | File | What it does |
 | --- | --- |
-| lib/main.dart | Entry point, Material theme hookup, app-width constraint, session lifetime and five-tab Team Lead navigation. |
-| lib/models.dart | Employee, attendance, visit, evidence and payroll models. Contains the fixtures, validation rules and state changes. |
-| lib/auth.dart | Sign-in form, password visibility, simulated match, failure and retry. |
+| lib/api.dart | Backend client: base URL, sign-in (password, then selfie), token storage, automatic token refresh, error messages. |
+| lib/main.dart | Entry point, session restore, five-tab navigation, pull-to-refresh, logout. |
+| lib/models.dart | Typed models for the server's JSON and `FieldForceData`, which loads the dashboard, team, visits, targets and monthly performance and sends review decisions and payroll recommendations. |
+| lib/auth.dart | Sign-in form and face verification against the server. |
 | lib/face_camera.dart | Live camera preview, selfie capture, retake and camera error handling. |
-| lib/overview.dart | Dashboard, team filters, map, employee detail, profile and logout. |
-| lib/reviews.dart | Review status tabs, visit details, evidence previews, correction/rejection/escalation forms and audit outcomes. |
-| lib/performance.dart | December team targets, November performance, payroll recommendation form and confirmation. |
-| lib/ui.dart | Colors, theme, buttons, cards, status chips, progress bars and schematic maps. |
-| test/workflows_test.dart | Progression and state checks for the main prototype flows. |
-| android/, web/ | Generated platform entry points. UI and workflow changes belong in lib/. |
+| lib/field_work_data.dart | The lead's own shift (check-in/out with selfie and GPS), live GPS upload and own visits. |
+| lib/overview.dart | Home, team filters, team map, employee detail, profile. |
+| lib/reviews.dart | Review tabs, visit details with photos, correction/rejection/escalation forms, audit history. |
+| lib/performance.dart | Team targets, monthly performance and payroll recommendations. |
+| lib/ui.dart | Colors, theme, buttons, cards, status chips, progress bars and the schematic map. |
+| test/ | Tests run against an in-memory fake backend (`test/fake_backend.dart`). |
 
-`main()` starts `FieldForceApp`. The app creates one `FieldForceData` instance, which keeps sample data for the current app session. A successful face match opens `TeamLeadShell`. The shell listens to the data model and updates list counts, review status, and target or payroll progress after local actions.
+`main()` starts `FieldForceApp`, which restores a saved session or shows sign-in. `TeamLeadShell` creates `FieldForceData` and `FieldWorkData`, loads everything from the server, and reloads when the app returns to the foreground or the user pulls down to refresh.
+
+## API routes used
+
+| Screen | Routes |
+| --- | --- |
+| Sign-in | `POST /auth/login`, `POST /auth/face`, `POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me` |
+| Home, Team, map | `GET /dashboard/team-lead`, `GET /teams/{id}/members`, `GET /attendance/team` |
+| Reviews | `GET /visits?scope=team`, `POST /approvals/{visit}/{approve, request-correction, reject, escalate}` |
+| Targets, payroll | `GET /targets/achievement`, `GET /reports/performance`, `POST /payroll/recommendations` |
+| My field work | `GET /attendance/active`, `GET /attendance/my-history`, `POST /attendance/check-in`, `POST /attendance/check-out`, `POST /tracking/location`, `GET/POST /visits` |
+
+Review decisions send the visit's `version`; if someone else changed the visit first, the app shows the message and reloads. Visit photos load from short-lived signed links.
 
 ## 3. Screen-to-code mapping
 
@@ -50,46 +64,45 @@ For an Android device or emulator, install and configure the Android SDK first. 
 | --- | --- | --- |
 | 1 | Login | App start |
 | 2 | Face verification | Continue to face check |
-| 3 | Face matched, role confirmed | Match |
-| 4 | Face not matched | No match |
-| 5 | Home | Open Team Lead app |
+| 3 | Face matched, role confirmed | Verify and sign in |
+| 4 | Face not matched | Server returns no match → Retake selfie |
+| 5 | Home | After a successful face check |
 | 6 | My team | Team tab |
 | 7 | Team map | Home → Team map or My team → Map |
-| 8 | Employee detail | My team → Ravi Kumar |
-| 9 | Pending reviews | Reviews tab or Home → Review 5 pending visits |
-| 10 | Review a visit | Reviews → Lakshmi Agencies |
+| 8 | Employee detail | My team → an employee |
+| 9 | Pending reviews | Reviews tab or Home → Review pending visits |
+| 10 | Review a visit | Reviews → a pending visit |
 | 11 | Approved with audit history | Open an eligible pending visit → Approve |
 | 12 | Request correction | Open a pending visit → Request correction |
 | 13 | Correction requested | Select a reason, add details, and send back |
 | 14 | Reject a visit | Open a pending visit → Reject |
 | 15 | Rejected | Select a reason, add details, and reject |
-| 16 | Suspicious visit | Home or Reviews → New Bharat Traders |
-| 17 | Escalate to Admin | Suspicious visit → Escalate to Admin |
+| 16 | Flagged visit | Home → Needs your attention, or a flagged visit in Reviews |
+| 17 | Escalate to Admin | Flagged visit → Escalate to Admin |
 | 18 | Escalated | Select a reason, add details, and send |
 | 19 | Team targets | Performance tab or Home → Targets |
 | 20 | Monthly performance | Team targets → Verify monthly performance, or Home → Payroll |
-| 21 | Verify and recommend | Monthly performance → Ravi Kumar |
+| 21 | Verify and recommend | Monthly performance → an employee |
 | 22 | Recommendation submitted | Submit recommendation |
 | 23 | Profile | Profile tab |
 
-Each pending visit accepts one local decision. Use separate pending visits for different outcomes, or restart the app to reset the sample data. Only the suspicious visit has the Escalate action. Select **Hold for review** or **Recommend with a change** to see the payroll remarks validation. After submission, the recommendation can be reopened in read-only form.
+The buttons on a visit follow the server's `allowed_actions`: a flagged visit can't be approved by a Team Lead, only sent back, rejected or escalated to Admin. **Hold for review** and **Recommend with a change** need remarks. A submitted recommendation opens read-only.
 
 ## 4. Team Lead field work
 
-1. After the login face check, open **Home**. In **My field work**, select **Check in**.
-2. Start the camera, capture a selfie, and select **Simulate match**. Capture a fresh GPS location and confirm check-in.
-3. Use **Attendance & GPS** to view the most recent live location. Tracking runs during an active shift while the signed-in app is in the foreground. Complete the same evidence steps to check out.
-4. In **My visits**, select **Add field visit**. Enter the outlet, purpose, and visit details. Capture a selfie and GPS location, then save.
-5. **Profile** links to **My attendance report** and **Employee attendance history**. The Team Lead report shows recorded shifts and worked time. Employee history uses the sample roster, since the frontend has no employee attendance feed.
+1. On **Home**, in **My field work**, select **Check in**.
+2. Start the camera, capture a selfie, capture a fresh GPS location and confirm. The server checks the selfie and opens the shift.
+3. While checked in and the app is open, GPS updates are sent to the server about every 30 seconds, so Admin and the live map see your position. Check out the same way.
+4. In **My visits**, select **Add field visit**. Enter the outlet, purpose and details, capture a selfie and GPS location, then save. The visit is sent to Admin for approval.
+5. **Profile** links to **My attendance report** and **Employee attendance history**, both read from the server.
 
-On Chrome, camera and location access require localhost or HTTPS and browser permission. Team Lead shift and visit details stay in the current browser profile and origin or Android app. Visit selfies are viewable during the current session. The face match is simulated and the app has no server upload.
+On Chrome, camera and location access require localhost or HTTPS and browser permission.
 
-## 5. Frontend data and integration points
+## 5. Notes
 
-- The face-check page can capture a real selfie for a local preview. Identity matching, employee visit evidence, employee map locations and audit events use sample data.
-- Visit actions, audit history and payroll recommendations live in memory. Refreshing or closing the app resets them. There are no external notifications, uploads, databases or payroll transactions.
-- Update the fixtures in `models.dart` to change employees, visits and their default statuses. Put any future API integration behind the state and validation methods in `FieldForceData` so the screens stay focused on presentation.
-- The prototype opens the sample Team Lead account for frontend testing.
+- The backend's face check is a stub that accepts any selfie until a real face provider is configured on the server. The app needs no change when that happens.
+- Tokens are kept with `shared_preferences`. For production Android builds, consider moving them to encrypted storage (for example `flutter_secure_storage`).
+- The Android manifest allows internet access. Use an HTTPS server address for release builds; Android blocks plain HTTP by default.
 
 ## 6. Verify after making changes
 

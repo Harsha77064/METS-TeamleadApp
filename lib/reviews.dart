@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'api.dart';
 import 'models.dart';
 import 'ui.dart';
 
@@ -9,10 +10,41 @@ Future<bool?> openVisit(
   Visit visit,
 ) => openPage<bool>(
   context,
-  visit.status == VisitStatus.pending
+  visit.status == VisitStatus.pending && visit.allowedActions.isNotEmpty
       ? VisitDetailPage(data: data, visit: visit)
-      : VisitOutcomePage(visit: visit),
+      : VisitOutcomePage(visit: visit, data: data),
 );
+
+/// Reason labels shown to the lead, with the codes the server stores.
+const _reasons = {
+  ReviewAction.correction: {
+    'Photo is unclear': 'photo_unclear',
+    'Photo is missing': 'photo_missing',
+    'Visit details are wrong': 'details_incorrect',
+    'Other': 'other',
+  },
+  ReviewAction.reject: {
+    'Outside assigned area': 'outside_assigned_area',
+    'Duplicate visit': 'duplicate_visit',
+    'Visit could not be verified': 'unverifiable_visit',
+    'Other': 'other',
+  },
+  ReviewAction.escalate: {
+    'Location does not match': 'location_mismatch',
+    'Photo looks suspicious': 'suspicious_photo',
+    'Employee disputes a decision': 'disputed_decision',
+    'Other': 'other',
+  },
+};
+
+String reasonLabel(String? code) {
+  for (final group in _reasons.values) {
+    for (final entry in group.entries) {
+      if (entry.value == code) return entry.key;
+    }
+  }
+  return code ?? '';
+}
 
 class ReviewList extends StatelessWidget {
   const ReviewList({
@@ -25,7 +57,7 @@ class ReviewList extends StatelessWidget {
   });
   final FieldForceData data;
   final VisitStatus status;
-  final Employee? employee;
+  final Person? employee;
   final ValueChanged<VisitStatus> onStatus;
   final VoidCallback onClearEmployee;
 
@@ -34,7 +66,7 @@ class ReviewList extends StatelessWidget {
     final visits = data.visits.where(
       (visit) =>
           visit.status == status &&
-          (employee == null || visit.employee == employee),
+          (employee == null || visit.employee.id == employee!.id),
     );
     final pending = data.count(VisitStatus.pending, employee: employee);
     return Column(
@@ -91,7 +123,7 @@ class ReviewList extends StatelessWidget {
                 ),
               Caption(
                 status == VisitStatus.pending
-                    ? 'TODAY'
+                    ? 'WAITING FOR YOUR REVIEW'
                     : status.label.toUpperCase(),
                 bold: true,
               ),
@@ -119,7 +151,7 @@ class ReviewList extends StatelessWidget {
                       ],
                       const SizedBox(height: 5),
                       Caption(
-                        '${visit.employee.name} · ${visit.start} · ${visit.photos.length} ${visit.photos.length == 1 ? 'photo' : 'photos'}',
+                        '${visit.employee.name} · ${shortDate(visit.createdAt)}, ${visit.start} · ${visit.photos.length} ${visit.photos.length == 1 ? 'photo' : 'photos'}',
                       ),
                     ],
                   ),
@@ -147,24 +179,49 @@ class VisitDetailPage extends StatefulWidget {
 class _VisitDetailPageState extends State<VisitDetailPage> {
   Visit get visit => widget.visit;
   bool _navigating = false;
+  bool _saving = false;
 
-  Future<void> _outcome() async {
-    if (_navigating) return;
+  Future<void> _outcome(Visit updated) async {
     _navigating = true;
-    await openPage<bool>(context, VisitOutcomePage(visit: visit));
+    await openPage<bool>(
+      context,
+      VisitOutcomePage(visit: updated, data: widget.data),
+    );
     if (mounted) Navigator.of(context).pop(true);
   }
 
-  Future<void> _decisionForm(VisitStatus status) async {
-    if (_navigating) return;
+  Future<void> _approve() async {
+    if (_navigating || _saving) return;
+    setState(() => _saving = true);
+    try {
+      final updated = await widget.data.decide(visit, ReviewAction.approve);
+      if (mounted) await _outcome(updated);
+    } on ApiException catch (e) {
+      if (mounted) _failed(e);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _failed(ApiException e) {
+    notify(context, e.message);
+    // Someone else changed the visit: show the latest state.
+    if (e.status == 409) {
+      widget.data.load();
+      Navigator.of(context).pop(true);
+    }
+  }
+
+  Future<void> _decisionForm(ReviewAction action) async {
+    if (_navigating || _saving) return;
     _navigating = true;
-    final submitted = await openPage<bool>(
+    final updated = await openPage<Visit>(
       context,
-      _DecisionForm(data: widget.data, visit: visit, status: status),
+      _DecisionForm(data: widget.data, visit: visit, action: action),
     );
     if (!mounted) return;
     _navigating = false;
-    if (submitted == true) _outcome();
+    if (updated != null) await _outcome(updated);
   }
 
   @override
@@ -173,29 +230,27 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
     body: PageList(
       children: [
         if (visit.needsAttention)
-          const Panel(
-            color: Color(0xFF47251B),
+          Panel(
+            color: const Color(0xFF47251B),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
+                const Row(
                   children: [
                     Icon(Icons.warning_amber_rounded, color: salmon, size: 18),
                     SizedBox(width: 6),
                     Expanded(
                       child: Caption(
-                        'Location mismatch',
+                        'Location check flagged',
                         color: salmon,
                         bold: true,
                       ),
                     ),
                   ],
                 ),
-                SizedBox(height: 4),
-                Caption(
-                  'The photo was taken 1.8 km from the outlet.',
-                  color: textMain,
-                ),
+                const SizedBox(height: 4),
+                for (final flag in visit.flags)
+                  Caption(flag.message, color: textMain),
               ],
             ),
           ),
@@ -206,13 +261,14 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
             children: [
               title('Photos', size: 14),
               const SizedBox(height: 9),
+              if (visit.photos.isEmpty) const Caption('No photos attached.'),
               Row(
                 children: [
-                  for (final evidence in visit.photos)
+                  for (final photo in visit.photos.take(3))
                     Expanded(
                       child: Padding(
                         padding: const EdgeInsets.only(right: 5),
-                        child: _EvidenceTile(evidence: evidence),
+                        child: _EvidenceTile(photo: photo),
                       ),
                     ),
                   for (var i = visit.photos.length; i < 3; i++) const Spacer(),
@@ -229,16 +285,22 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
               const SizedBox(height: 8),
               SchematicMap(
                 height: 130,
-                markers: visit.mismatch
-                    ? const [
-                        MapMarker('Outlet', -.63, -.32, lightBlue),
-                        MapMarker('Photo', .60, .43, salmon),
-                      ]
-                    : const [MapMarker('Visit', .05, .06, lightBlue)],
+                markers: [
+                  MapMarker(
+                    'Visit',
+                    .05,
+                    .06,
+                    visit.mismatch ? salmon : lightBlue,
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
-              Caption(visit.coordinates, color: textMain, bold: true),
-              Caption('${visit.area} · ${visit.distance}'),
+              Caption(
+                visit.geo?.coordinates ?? 'No GPS location recorded',
+                color: textMain,
+                bold: true,
+              ),
+              if (visit.area != null) Caption(visit.area!),
             ],
           ),
         ),
@@ -247,14 +309,12 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               title('Timestamps', size: 14),
-              TextRow('Visit started', visit.start),
               TextRow(
-                visit.photos.length == 1 ? 'Photo taken' : 'Photos taken',
-                visit.photos.length == 1
-                    ? visit.photos.first.time
-                    : '${visit.photos.first.time} – ${visit.photos.last.time}',
-                divider: true,
+                'Visit started',
+                '${shortDate(visit.createdAt)}, ${visit.start}',
               ),
+              if (visit.geo case final geo?)
+                TextRow('GPS reading', clock(geo.at), divider: true),
               TextRow('Submitted', visit.submitted, divider: true),
             ],
           ),
@@ -265,14 +325,16 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
             children: [
               title('Description', size: 14),
               const SizedBox(height: 5),
+              if (visit.summary.isNotEmpty) Caption(visit.summary),
+              if (visit.contact != null) Caption('Met ${visit.contact}'),
               Caption(visit.description, color: textMain),
             ],
           ),
         ),
         Note(
-          visit.mismatch
-              ? 'This visit is on hold until its location mismatch is resolved.'
-              : 'If approved, this visit counts towards eligible field visits and sales value.',
+          visit.can(ReviewAction.approve)
+              ? 'If approved, this visit counts towards eligible field visits and sales value.'
+              : 'This visit is flagged. Escalate it to Admin, send it back or reject it.',
           icon: Icons.info_outline,
         ),
       ],
@@ -281,24 +343,32 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (visit.mismatch)
+          if (visit.can(ReviewAction.approve))
+            primary(
+              _saving ? 'Approving…' : 'Approve',
+              _saving ? null : _approve,
+            )
+          else if (visit.can(ReviewAction.escalate))
             primary(
               'Escalate to Admin',
-              () => _decisionForm(VisitStatus.escalated),
+              () => _decisionForm(ReviewAction.escalate),
               color: orange,
+            ),
+          if (visit.can(ReviewAction.approve) &&
+              visit.can(ReviewAction.escalate))
+            TextButton(
+              onPressed: () => _decisionForm(ReviewAction.escalate),
+              child: const Text('Escalate to Admin'),
             )
           else
-            primary('Approve', () {
-              if (!_navigating &&
-                  widget.data.decide(visit, VisitStatus.approved))
-                _outcome();
-            }),
-          const SizedBox(height: 7),
+            const SizedBox(height: 7),
           Row(
             children: [
               Expanded(
                 child: OutlinedButton(
-                  onPressed: () => _decisionForm(VisitStatus.correction),
+                  onPressed: visit.can(ReviewAction.correction)
+                      ? () => _decisionForm(ReviewAction.correction)
+                      : null,
                   child: const Text(
                     'Request correction',
                     textAlign: TextAlign.center,
@@ -309,7 +379,9 @@ class _VisitDetailPageState extends State<VisitDetailPage> {
               Expanded(
                 child: OutlinedButton(
                   style: _rejectStyle(),
-                  onPressed: () => _decisionForm(VisitStatus.rejected),
+                  onPressed: visit.can(ReviewAction.reject)
+                      ? () => _decisionForm(ReviewAction.reject)
+                      : null,
                   child: const Text('Reject'),
                 ),
               ),
@@ -327,24 +399,30 @@ ButtonStyle _rejectStyle() => OutlinedButton.styleFrom(
 );
 
 class _EvidenceTile extends StatelessWidget {
-  const _EvidenceTile({required this.evidence});
-  final Evidence evidence;
+  const _EvidenceTile({required this.photo});
+  final Photo photo;
+
+  Widget _image({BoxFit fit = BoxFit.cover}) => Image.network(
+    photo.url,
+    fit: fit,
+    errorBuilder: (_, _, _) =>
+        const Center(child: Icon(Icons.broken_image_outlined, color: muted)),
+    loadingBuilder: (context, child, progress) => progress == null
+        ? child
+        : const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+  );
 
   @override
   Widget build(BuildContext context) => Panel(
-    color: evidence.color,
-    padding: const EdgeInsets.all(8),
+    padding: const EdgeInsets.all(6),
     onTap: () => showDialog<void>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: Text(evidence.label),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(evidence.icon, size: 70, color: lightBlue),
-            const SizedBox(height: 12),
-            Caption('Sample evidence · ${evidence.time}'),
-          ],
+        title: Text(photo.label),
+        content: SizedBox(
+          width: 360,
+          height: 360,
+          child: _image(fit: BoxFit.contain),
         ),
         actions: [
           TextButton(
@@ -357,14 +435,16 @@ class _EvidenceTile extends StatelessWidget {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(evidence.icon, size: 19),
-        const SizedBox(height: 11),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: AspectRatio(aspectRatio: 1, child: _image()),
+        ),
+        const SizedBox(height: 5),
         Text(
-          evidence.label,
+          photo.label,
           maxLines: 2,
           style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
         ),
-        Caption(evidence.time),
       ],
     ),
   );
@@ -400,7 +480,7 @@ class _VisitHeader extends StatelessWidget {
         const SizedBox(height: 4),
         Caption(
           subtitle ??
-              (detail
+              (detail && visit.summary.isNotEmpty
                   ? visit.summary
                   : 'Visit #${visit.id} · ${visit.employee.name}'),
         ),
@@ -417,7 +497,7 @@ class _VisitHeader extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     title(visit.employee.name, size: 13),
-                    const Caption('Market Executive'),
+                    Caption('Market Executive · ${visit.employee.code}'),
                   ],
                 ),
               ),
@@ -433,11 +513,11 @@ class _DecisionForm extends StatefulWidget {
   const _DecisionForm({
     required this.data,
     required this.visit,
-    required this.status,
+    required this.action,
   });
   final FieldForceData data;
   final Visit visit;
-  final VisitStatus status;
+  final ReviewAction action;
 
   @override
   State<_DecisionForm> createState() => _DecisionFormState();
@@ -447,6 +527,7 @@ class _DecisionFormState extends State<_DecisionForm> {
   final _form = GlobalKey<FormState>();
   final _notes = TextEditingController();
   String? _reason;
+  bool _saving = false;
 
   @override
   void dispose() {
@@ -454,21 +535,33 @@ class _DecisionFormState extends State<_DecisionForm> {
     super.dispose();
   }
 
-  void _submit() {
-    if (!_form.currentState!.validate()) return;
-    final saved = widget.data.decide(
-      widget.visit,
-      widget.status,
-      reason: _reason,
-      notes: _notes.text,
-    );
-    if (saved) Navigator.of(context).pop(true);
+  Future<void> _submit() async {
+    if (_saving || !_form.currentState!.validate()) return;
+    setState(() => _saving = true);
+    try {
+      final updated = await widget.data.decide(
+        widget.visit,
+        widget.action,
+        reasonCode: _reasons[widget.action]![_reason],
+        notes: _notes.text,
+      );
+      if (mounted) Navigator.of(context).pop(updated);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      notify(context, e.message);
+      if (e.status == 409) {
+        widget.data.load();
+        Navigator.of(context).pop();
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final visit = widget.visit;
-    final status = widget.status;
+    final status = widget.action.status;
     final (
       pageTitle,
       groupLabel,
@@ -480,12 +573,7 @@ class _DecisionFormState extends State<_DecisionForm> {
       VisitStatus.correction => (
         'Request correction',
         'Reason *',
-        [
-          'Photo is unclear',
-          'Photo is missing',
-          'Visit details are wrong',
-          'Other',
-        ],
+        _reasons[ReviewAction.correction]!.keys.toList(),
         'What should ${visit.employee.firstName} fix? *',
         'The invoice photo is blurred. Please take it again.',
         'Send back to ${visit.employee.firstName}',
@@ -493,27 +581,17 @@ class _DecisionFormState extends State<_DecisionForm> {
       VisitStatus.rejected => (
         'Reject visit',
         'Reason *',
-        [
-          'Outside assigned area',
-          'Duplicate visit',
-          'Visit could not be verified',
-          'Other',
-        ],
+        _reasons[ReviewAction.reject]!.keys.toList(),
         'Explain your decision *',
-        'Same order was already submitted on Tue 1 Dec.',
+        'The same order was already submitted earlier.',
         'Reject visit',
       ),
       VisitStatus.escalated => (
         'Escalate to Admin',
         'What is the problem? *',
-        [
-          'Location does not match',
-          'Photo looks suspicious',
-          'Employee disputes a decision',
-          'Other',
-        ],
+        _reasons[ReviewAction.escalate]!.keys.toList(),
         'Details *',
-        'Photo location is 1.8 km from the outlet.',
+        'Explain what Admin should check.',
         'Send to Admin',
       ),
       _ => throw StateError('A decision form requires a reason.'),
@@ -584,7 +662,7 @@ class _DecisionFormState extends State<_DecisionForm> {
                   children: [
                     title('Sent with this report', size: 14),
                     const Caption(
-                      'Sample photo evidence, GPS coordinates, timestamps and audit history.',
+                      'Photos, GPS coordinates, timestamps and audit history.',
                     ),
                   ],
                 ),
@@ -604,13 +682,13 @@ class _DecisionFormState extends State<_DecisionForm> {
                 width: double.infinity,
                 child: OutlinedButton(
                   style: _rejectStyle(),
-                  onPressed: _submit,
-                  child: Text(button),
+                  onPressed: _saving ? null : _submit,
+                  child: Text(_saving ? 'Sending…' : button),
                 ),
               )
             : primary(
-                button,
-                _submit,
+                _saving ? 'Sending…' : button,
+                _saving ? null : _submit,
                 color: status == VisitStatus.escalated ? orange : null,
               ),
       ),
@@ -619,56 +697,58 @@ class _DecisionFormState extends State<_DecisionForm> {
 }
 
 class VisitOutcomePage extends StatelessWidget {
-  const VisitOutcomePage({super.key, required this.visit});
+  const VisitOutcomePage({super.key, required this.visit, required this.data});
   final Visit visit;
+  final FieldForceData data;
 
   @override
   Widget build(BuildContext context) {
-    final decision = visit.decision!;
-    final (
-      heading,
-      helper,
-      effect,
-      action,
-      icon,
-      color,
-    ) = switch (decision.status) {
+    final first = visit.employee.firstName;
+    final (heading, helper, effect, icon, color) = switch (visit.status) {
       VisitStatus.approved => (
         'Visit approved',
-        'Decision recorded for ${visit.employee.firstName}.',
+        'Decision recorded for $first.',
         'Counts towards eligible field visits and sales value.',
-        'Approved',
         Icons.check_circle_outline,
         green,
       ),
       VisitStatus.correction => (
-        'Sent back to ${visit.employee.firstName}',
+        'Sent back to $first',
         'The visit can return after resubmission.',
         'Does not count towards targets until approved.',
-        'Correction requested',
         Icons.check_circle_outline,
         salmon,
       ),
       VisitStatus.rejected => (
         'Visit rejected',
-        'Decision recorded for ${visit.employee.firstName}.',
+        'Decision recorded for $first.',
         'Does not count towards targets.',
-        'Rejected',
         Icons.cancel_outlined,
         muted,
       ),
       VisitStatus.escalated => (
-        'Sent to Admin',
+        'With Admin',
         'Escalation recorded for Admin review.',
         'On hold. Does not count towards targets.',
-        'Escalated to Admin',
         Icons.check_circle_outline,
         lightBlue,
       ),
-      _ => throw StateError('An outcome screen requires a recorded decision.'),
+      VisitStatus.pending => (
+        'Waiting for review',
+        'No decision yet.',
+        'Does not count towards targets until approved.',
+        Icons.hourglass_empty,
+        yellow,
+      ),
     };
-    final time = MaterialLocalizations.of(context)
-        .formatTimeOfDay(TimeOfDay.fromDateTime(decision.time));
+    Color stageColor(String? status) => switch (status) {
+      'approved' => green,
+      'correction' => salmon,
+      'rejected' => muted,
+      'escalated' => lightBlue,
+      'pending' => yellow,
+      _ => muted,
+    };
     return Scaffold(
       appBar: pageBar('Visit #${visit.id}'),
       body: PageList(
@@ -686,46 +766,49 @@ class VisitOutcomePage extends StatelessWidget {
             ),
           ),
           _VisitHeader(visit: visit, subtitle: effect),
+          if (visit.photos.isNotEmpty)
+            Panel(
+              child: Row(
+                children: [
+                  for (final photo in visit.photos.take(3))
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 5),
+                        child: _EvidenceTile(photo: photo),
+                      ),
+                    ),
+                  for (var i = visit.photos.length; i < 3; i++) const Spacer(),
+                ],
+              ),
+            ),
           Panel(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 title('Audit history'),
                 const SizedBox(height: 12),
-                _AuditItem(
-                  action,
-                  'Priya Sharma (TL-2041) · $time',
-                  color: color,
-                  stages: [
-                    StatusPill.visit(VisitStatus.pending),
-                    const Caption('→'),
-                    StatusPill.visit(decision.status),
-                  ],
-                  note: decision.reason == null
-                      ? null
-                      : '${decision.reason}: ${decision.notes}',
-                ),
-                _AuditItem(
-                  'Submitted for approval',
-                  '${visit.employee.name} (${visit.employee.id}) · ${visit.submitted}',
-                  color: yellow,
-                  stages: [
-                    const StatusPill('Draft', muted, line),
-                    const Caption('→'),
-                    StatusPill.visit(VisitStatus.pending),
-                  ],
-                ),
-                _AuditItem(
-                  'Visit created',
-                  '${visit.employee.name} (${visit.employee.id}) · ${visit.start}',
-                  color: muted,
-                  stages: const [StatusPill('Draft', muted, line)],
-                ),
+                for (final event in visit.history)
+                  _AuditItem(
+                    event.title,
+                    '${event.by} · ${shortDate(event.time)}, ${clock(event.time)}',
+                    color: stageColor(event.status),
+                    stages: [
+                      if (event.status case final status?)
+                        StatusPill.visit(VisitStatusLabel.parse(status)),
+                    ],
+                    note: event.reasonCode == null && event.note == null
+                        ? null
+                        : [
+                            if (event.reasonCode != null)
+                              reasonLabel(event.reasonCode),
+                            ?event.note,
+                          ].join(': '),
+                  ),
               ],
             ),
           ),
           const Note(
-            'Audit entries are read-only during this prototype session.',
+            'Audit entries are kept on the server and cannot be changed.',
           ),
         ],
       ),

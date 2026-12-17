@@ -1,8 +1,12 @@
+import 'package:fieldforce_team_lead/api.dart';
+import 'package:fieldforce_team_lead/auth.dart';
 import 'package:fieldforce_team_lead/main.dart';
 import 'package:fieldforce_team_lead/models.dart';
-import 'package:flutter/services.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:fieldforce_team_lead/ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'fake_backend.dart';
 
 Future<void> tap(WidgetTester tester, String label) async {
   final target = find.text(label);
@@ -16,203 +20,200 @@ Future<void> tab(WidgetTester tester, String label) async {
   await tester.pumpAndSettle();
 }
 
-Future<void> openFaceCheck(
-  WidgetTester tester, {
-  String teamLeadId = 'TL-DEMO-001',
-  String? password,
-}) async {
+void _phone(WidgetTester tester) {
   tester.view.physicalSize = const Size(410, 880);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  await tester.pumpWidget(const FieldForceApp());
-  await tester.enterText(find.byType(TextFormField).at(0), teamLeadId);
-  if (password != null) {
-    await tester.enterText(find.byType(TextFormField).at(1), password);
-  }
-  await tap(tester, 'Continue to face check');
 }
 
-Future<void> signIn(WidgetTester tester, {bool retry = false}) async {
-  await openFaceCheck(tester);
-  if (retry) {
-    await tap(tester, 'No match');
-    expect(find.text('Face not matched'), findsOneWidget);
-    await tap(tester, 'Try again');
-  }
-  await tap(tester, 'Match');
-  expect(find.text('Face matched'), findsOneWidget);
-  await tap(tester, 'Open Team Lead app');
-  expect(find.text('Review 5 pending visits'), findsOneWidget);
+Future<FakeBackend> openApp(WidgetTester tester) async {
+  _phone(tester);
+  final backend = FakeBackend();
+  final api = backend.api();
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: appTheme(),
+      home: TeamLeadShell(
+        api: api,
+        login: () => LoginPage(api: api, app: () => const SizedBox()),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return backend;
 }
 
 void main() {
-  testWidgets('any test ID and password advance to face verification', (
-    tester,
-  ) async {
-    await openFaceCheck(
-      tester,
-      teamLeadId: 'fake lead 99',
-      password: 'anything',
-    );
-    expect(find.text('Face verification'), findsOneWidget);
+  test('loading reads every screen from the server', () async {
+    final backend = FakeBackend();
+    final data = FieldForceData(backend.api());
+    addTearDown(data.dispose);
+    await data.load();
+    expect(data.error, isNull);
+    expect(data.me.name, 'Priya Sharma');
+    expect(data.me.teamId, 1);
+    expect(data.employees.map((e) => e.name), ['Ravi Kumar', 'Anita Sharma']);
+    expect(data.employees.first.attendance, Attendance.present);
+    expect(data.employees.first.planned, 6);
+    expect(data.employees.first.sales?.progressText, '₹1.03L / ₹3L');
+    expect(data.employees.last.attendance, Attendance.notIn);
+    expect(data.count(VisitStatus.pending), 2);
+    expect(data.visits.last.needsAttention, isTrue);
+    expect(data.visits.last.can(ReviewAction.approve), isFalse);
+    expect(data.teamTarget('sales')?.percent, 38);
+    expect(data.payrollPeriod, '2026-11');
+    expect(data.monthly.single.paidDays, 25);
   });
 
-  testWidgets('an empty Team Lead ID stays on the login screen', (
+  test('a decision sends the visit version and reason code', () async {
+    final backend = FakeBackend();
+    backend.routes['POST /approvals/FV-2/escalate'] = (_) => {
+      ...backend.visits[1],
+      'status': 'escalated',
+      'allowed_actions': <String>[],
+    };
+    final data = FieldForceData(backend.api());
+    addTearDown(data.dispose);
+    await data.load();
+    final flagged = data.visits.firstWhere((v) => v.id == 'FV-2');
+    final updated = await data.decide(
+      flagged,
+      ReviewAction.escalate,
+      reasonCode: 'location_mismatch',
+      notes: '  Photo is far from the outlet. ',
+    );
+    expect(backend.calls('POST', '/approvals/FV-2/escalate').single.json, {
+      'expected_version': 3,
+      'reason_code': 'location_mismatch',
+      'notes': 'Photo is far from the outlet.',
+    });
+    expect(updated.status, VisitStatus.escalated);
+    expect(data.count(VisitStatus.escalated), 1);
+    expect(data.count(VisitStatus.pending), 1);
+  });
+
+  testWidgets('an empty Team Lead ID or password stays on the login screen', (
     tester,
   ) async {
-    await openFaceCheck(tester, teamLeadId: '   ', password: 'anything');
+    _phone(tester);
+    final backend = FakeBackend();
+    final api = backend.api(tokens: MemoryTokenStore());
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: appTheme(),
+        home: LoginPage(api: api, app: () => const SizedBox()),
+      ),
+    );
+    await tap(tester, 'Continue to face check');
     expect(find.text('Enter a Team Lead ID.'), findsOneWidget);
+    expect(find.text('Enter your password.'), findsOneWidget);
+    expect(backend.sent, isEmpty);
+  });
+
+  testWidgets('a wrong password shows the server message', (tester) async {
+    _phone(tester);
+    final backend = FakeBackend();
+    backend.failures['POST /auth/login'] = (
+      401,
+      {'detail': 'Wrong login ID or password.'},
+    );
+    final api = backend.api(tokens: MemoryTokenStore());
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: appTheme(),
+        home: LoginPage(api: api, app: () => const SizedBox()),
+      ),
+    );
+    await tester.enterText(find.byType(TextFormField).at(0), 'TL-2041');
+    await tester.enterText(find.byType(TextFormField).at(1), 'wrong');
+    await tap(tester, 'Continue to face check');
+    expect(find.text('Wrong login ID or password.'), findsOneWidget);
     expect(find.text('Face verification'), findsNothing);
   });
 
-  testWidgets('denied camera permission keeps the demo sign-in usable', (
-    tester,
-  ) async {
-    const channel = MethodChannel('plugins.flutter.io/camera');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'availableCameras');
-      throw PlatformException(code: 'CameraAccessDenied');
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await openFaceCheck(tester);
-    await tap(tester, 'Start camera');
-    expect(
-      find.text(
-        'Camera permission was denied. Allow camera access for this app and try again.',
-      ),
-      findsOneWidget,
-    );
-    expect(find.text('Face matched'), findsNothing);
-    await tap(tester, 'Match');
-    expect(find.text('Face matched'), findsOneWidget);
+  testWidgets('home shows the team from the server', (tester) async {
+    await openApp(tester);
+    expect(find.text('Priya Sharma'), findsOneWidget);
+    expect(find.text('Team Lead · Hyderabad West'), findsOneWidget);
+    expect(find.text('Review 2 pending visits'), findsOneWidget);
+    expect(find.text('/ 12 planned'), findsOneWidget);
+    expect(find.text('38%'), findsOneWidget);
+    expect(find.text('Ravi Kumar · GPS accuracy was low'), findsOneWidget);
   });
 
-  test('only valid decisions update the visit counters and targets', () {
-    final data = FieldForceData();
-    addTearDown(data.dispose);
-    final flagged = data.visits.firstWhere((visit) => visit.needsAttention);
-    final lakshmi = data.visits.firstWhere((visit) => visit.id == 'FV-2290');
-    expect(data.decide(flagged, VisitStatus.approved), isFalse);
-    expect(data.decide(flagged, VisitStatus.escalated), isFalse);
-    expect(
-      data.decide(lakshmi, VisitStatus.correction, reason: 'Photo', notes: ' '),
-      isFalse,
-    );
-    expect(data.decide(lakshmi, VisitStatus.approved), isTrue);
-    expect(data.decide(lakshmi, VisitStatus.approved), isFalse);
-    expect(data.fieldVisits, 329);
-    expect(data.count(VisitStatus.pending), 4);
-    expect(data.salesInLakhs, closeTo(17.446, .0001));
+  testWidgets('approving a visit updates the review list', (tester) async {
+    final backend = await openApp(tester);
+    await tap(tester, 'Review 2 pending visits');
+    await tap(tester, 'Om Sai Stores, Kondapur');
+    expect(find.text('Visit #FV-1'), findsOneWidget);
+    await tap(tester, 'Approve');
+    expect(find.text('Visit approved'), findsOneWidget);
+    expect(backend.calls('POST', '/approvals/FV-1/approve').single.json, {
+      'expected_version': 1,
+    });
+    await tap(tester, 'Back to reviews');
+    expect(find.text('Pending · 1'), findsOneWidget);
   });
 
   testWidgets(
-    'face failure can retry and approval returns to updated reviews',
+    'a flagged visit cannot be approved and escalation needs a reason',
     (tester) async {
-      await signIn(tester, retry: true);
-      await tap(tester, 'Review 5 pending visits');
-      await tap(tester, 'Lakshmi Agencies, Miyapur');
-      expect(find.text('Visit #FV-2290'), findsOneWidget);
-      await tap(tester, 'Approve');
-      expect(find.text('Visit approved'), findsOneWidget);
-      expect(find.text('Audit history'), findsOneWidget);
-      await tap(tester, 'Back to reviews');
-      expect(find.text('Pending · 4'), findsOneWidget);
-      await tap(tester, 'Approved');
-      expect(find.text('Lakshmi Agencies, Miyapur'), findsOneWidget);
-      expect(tester.takeException(), isNull);
+      final backend = await openApp(tester);
+      backend.routes['POST /approvals/FV-2/escalate'] = (_) => {
+        ...backend.visits[1],
+        'status': 'escalated',
+        'allowed_actions': <String>[],
+      };
+      await tap(tester, 'Review 2 pending visits');
+      await tap(tester, 'New Bharat Traders');
+      expect(find.text('Approve'), findsNothing);
+      await tap(tester, 'Escalate to Admin');
+      await tap(tester, 'Send to Admin');
+      expect(find.text('Select a reason.'), findsOneWidget);
+      await tap(tester, 'Location does not match');
+      await tester.enterText(find.byType(TextFormField), 'Check the GPS.');
+      await tap(tester, 'Send to Admin');
+      expect(find.text('With Admin'), findsOneWidget);
+      expect(backend.calls('POST', '/approvals/FV-2/escalate').single.json, {
+        'expected_version': 3,
+        'reason_code': 'location_mismatch',
+        'notes': 'Check the GPS.',
+      });
     },
   );
 
-  testWidgets('the location mismatch can be escalated from Home', (
-    tester,
-  ) async {
-    await signIn(tester);
-    await tap(tester, 'New Bharat Traders, Madhapur');
-    expect(find.text('Approve'), findsNothing);
-    await tap(tester, 'Escalate to Admin');
-    await tap(tester, 'Send to Admin');
-    expect(find.text('Select a reason.'), findsOneWidget);
-    await tap(tester, 'Location does not match');
-    await tester.enterText(
-      find.byType(TextFormField),
-      'Sample evidence was captured 1.8 km away.',
-    );
-    await tap(tester, 'Send to Admin');
-    expect(find.text('Sent to Admin'), findsOneWidget);
-    await tap(tester, 'Back to reviews');
-    expect(find.text('Pending · 4'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('team filters and employee review scope follow navigation', (
-    tester,
-  ) async {
-    await signIn(tester);
-    await tab(tester, 'Team');
-    await tap(tester, 'Not in');
-    expect(find.text('Kiran Rao'), findsOneWidget);
-    expect(find.text('Ravi Kumar'), findsNothing);
-    await tap(tester, 'All');
-    await tap(tester, 'Map');
-    expect(find.text('4 employees on duty'), findsOneWidget);
+  testWidgets('a payroll hold needs remarks and is sent once', (tester) async {
+    final backend = await openApp(tester);
+    await tab(tester, 'Performance');
+    await tap(tester, 'Verify monthly performance');
+    expect(find.text('0 of 1 submitted'), findsOneWidget);
     await tap(tester, 'Ravi Kumar');
-    await tap(tester, 'Review pending visits');
-    expect(find.text('Pending · 2'), findsOneWidget);
-    expect(find.text('Green Mart, Nizampet'), findsOneWidget);
-    expect(find.text('Om Sai Stores, Kondapur'), findsNothing);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('payroll recommendations update the employee and monthly tally', (
-    tester,
-  ) async {
-    await signIn(tester);
-    await tap(tester, 'Payroll');
-    expect(find.text('2 of 6 submitted'), findsOneWidget);
-    await tap(tester, 'Ravi Kumar');
+    await tap(tester, 'Hold for review');
     await tap(tester, 'Submit recommendation');
+    expect(find.text('Add remarks for a change or hold.'), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), 'Check two absences.');
+    await tap(tester, 'Submit recommendation');
+    expect(backend.calls('POST', '/payroll/recommendations').single.json, {
+      'employee_id': 3,
+      'period': '2026-11',
+      'choice': 'hold',
+      'remarks': 'Check two absences.',
+    });
+    expect(find.text('1 of 1 submitted'), findsOneWidget);
     expect(
       find.text('Recommendation for Ravi Kumar submitted'),
       findsOneWidget,
     );
-    expect(find.text('3 of 6 submitted'), findsOneWidget);
-    expect(tester.takeException(), isNull);
   });
 
-  for (final (action, reason, submit, result) in [
-    (
-      'Request correction',
-      'Photo is unclear',
-      'Send back to Ravi',
-      'Sent back to Ravi',
-    ),
-    ('Reject', 'Duplicate visit', 'Reject visit', 'Visit rejected'),
-  ]) {
-    testWidgets('$action validates and records an audit outcome', (
-      tester,
-    ) async {
-      await signIn(tester);
-      await tap(tester, 'Review 5 pending visits');
-      await tap(tester, 'Lakshmi Agencies, Miyapur');
-      await tap(tester, action);
-      await tap(tester, reason);
-      await tester.enterText(
-        find.byType(TextFormField),
-        'Please see the attached visit evidence.',
-      );
-      await tester.tap(
-        find.widgetWithText(
-          action == 'Reject' ? OutlinedButton : FilledButton,
-          submit,
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text(result), findsOneWidget);
-      expect(find.text('Audit history'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
-  }
+  testWidgets('the team page filters by attendance', (tester) async {
+    await openApp(tester);
+    await tab(tester, 'Team');
+    expect(find.text('Ravi Kumar'), findsOneWidget);
+    expect(find.text('Anita Sharma'), findsOneWidget);
+    await tap(tester, 'Not in');
+    expect(find.text('Ravi Kumar'), findsNothing);
+    expect(find.text('Anita Sharma'), findsOneWidget);
+  });
 }

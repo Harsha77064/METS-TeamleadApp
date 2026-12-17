@@ -24,8 +24,14 @@ Future<void> openAttendanceEvidence(
 }
 
 class FieldWorkPage extends StatefulWidget {
-  const FieldWorkPage({super.key, required this.data, this.openVisits = false});
+  const FieldWorkPage({
+    super.key,
+    required this.data,
+    required this.profile,
+    this.openVisits = false,
+  });
   final FieldWorkData data;
+  final Profile profile;
   final bool openVisits;
 
   @override
@@ -45,7 +51,7 @@ class _FieldWorkPageState extends State<FieldWorkPage> {
       _FieldEvidencePage(data: widget.data, task: _EvidenceTask.visit),
     );
     if (mounted && saved == true)
-      notify(context, 'Field visit saved on this device.');
+      notify(context, 'Field visit sent for approval.');
   }
 
   @override
@@ -78,11 +84,8 @@ class _FieldWorkPageState extends State<FieldWorkPage> {
               onSelectionChanged: (selected) =>
                   setState(() => _tab = selected.single),
             ),
-            if (!data.storageAvailable)
-              const Note(
-                'Local storage is unavailable. New records may only last for this session.',
-                icon: Icons.warning_amber_rounded,
-              ),
+            if (data.loadError case final error?)
+              Note(error, icon: Icons.warning_amber_rounded),
             if (_tab == _FieldTab.attendance) ...[
               Panel(
                 child: Column(
@@ -90,7 +93,7 @@ class _FieldWorkPageState extends State<FieldWorkPage> {
                   children: [
                     Row(
                       children: [
-                        Expanded(child: title('Priya Sharma')),
+                        Expanded(child: title(widget.profile.name)),
                         StatusPill(
                           active == null ? 'Checked out' : 'Checked in',
                           active == null ? muted : green,
@@ -99,7 +102,7 @@ class _FieldWorkPageState extends State<FieldWorkPage> {
                       ],
                     ),
                     const SizedBox(height: 5),
-                    const Caption('Team Lead · TL-2041'),
+                    Caption('Team Lead · ${widget.profile.code}'),
                     if (active != null)
                       TextRow(
                         'Checked in at',
@@ -160,12 +163,15 @@ class _FieldWorkPageState extends State<FieldWorkPage> {
               _LinkPanel(
                 'My attendance report',
                 Icons.receipt_long_outlined,
-                () => openPage<void>(context, LeadAttendanceReport(data: data)),
+                () => openPage<void>(
+                  context,
+                  LeadAttendanceReport(data: data, profile: widget.profile),
+                ),
               ),
             ] else ...[
               primary('Add field visit', _addVisit),
               const Caption(
-                'Capture a selfie and GPS position with each visit. Visits are saved on this device.',
+                'Capture a selfie and GPS position with each visit. Your visits go to Admin for approval.',
               ),
               if (data.visits.isEmpty)
                 const EmptyMessage('No field visits recorded yet.'),
@@ -175,7 +181,7 @@ class _FieldWorkPageState extends State<FieldWorkPage> {
                   Icons.place_outlined,
                   () => openPage<void>(context, _LeadVisitDetail(visit: visit)),
                   subtitle:
-                      '${visit.type} · ${_dateTime(context, visit.savedAt)}',
+                      '${visit.type} · ${_dateTime(context, visit.savedAt)} · ${_statusLabel(visit.status)}',
                 ),
             ],
           ],
@@ -216,15 +222,13 @@ class _FieldEvidencePageState extends State<_FieldEvidencePage> {
   ];
   String _type = _types.first;
   Uint8List? _selfie;
-  bool? _demoMatch;
   FieldPosition? _position;
   String? _gpsError;
   bool _locating = false;
   bool _saving = false;
 
   bool get _visit => widget.task == _EvidenceTask.visit;
-  bool get _faceCheckComplete =>
-      _selfie != null && (_visit || _demoMatch == true);
+  bool get _faceCheckComplete => _selfie != null;
 
   @override
   void dispose() {
@@ -274,7 +278,6 @@ class _FieldEvidencePageState extends State<_FieldEvidencePage> {
       } else {
         await widget.data.recordAttendance(
           checkout: widget.task == _EvidenceTask.checkout,
-          demoMatch: _demoMatch == true,
           selfie: selfie,
           position: position,
         );
@@ -338,14 +341,13 @@ class _FieldEvidencePageState extends State<_FieldEvidencePage> {
                   const SizedBox(height: 5),
                   Caption(
                     _visit
-                        ? 'Capture a live selfie at the visit site. The photo stays in this session.'
-                        : 'Capture a live selfie. Identity matching is simulated in this frontend.',
+                        ? 'Capture a live selfie at the visit site. It is sent with the visit.'
+                        : 'Capture a live selfie. The server checks it against your enrolled photo.',
                   ),
                   const SizedBox(height: 11),
                   FaceCamera(
                     onPhotoChanged: (photo) => setState(() {
                       _selfie = photo;
-                      _demoMatch = null;
                       _position = null;
                       _gpsError = null;
                     }),
@@ -353,35 +355,6 @@ class _FieldEvidencePageState extends State<_FieldEvidencePage> {
                         ? 'Visit selfie attached.'
                         : 'Attendance selfie captured.',
                   ),
-                  if (!_visit && _selfie != null) ...[
-                    const SizedBox(height: 10),
-                    Caption(
-                      switch (_demoMatch) {
-                        true => 'Demo face matched.',
-                        false => 'Demo face did not match. Retake your selfie and try again.',
-                        null => 'Choose an outcome for the demo face check.',
-                      },
-                      color: _demoMatch == true
-                          ? green
-                          : _demoMatch == false
-                          ? salmon
-                          : muted,
-                    ),
-                    if (_demoMatch == null)
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          OutlinedButton(
-                            onPressed: () => setState(() => _demoMatch = true),
-                            child: const Text('Simulate match'),
-                          ),
-                          OutlinedButton(
-                            onPressed: () => setState(() => _demoMatch = false),
-                            child: const Text('Simulate no match'),
-                          ),
-                        ],
-                      ),
-                  ],
                 ],
               ),
             ),
@@ -438,8 +411,13 @@ class _FieldEvidencePageState extends State<_FieldEvidencePage> {
 }
 
 class LeadAttendanceReport extends StatefulWidget {
-  const LeadAttendanceReport({super.key, required this.data});
+  const LeadAttendanceReport({
+    super.key,
+    required this.data,
+    required this.profile,
+  });
   final FieldWorkData data;
+  final Profile profile;
 
   @override
   State<LeadAttendanceReport> createState() => _LeadAttendanceReportState();
@@ -483,7 +461,10 @@ class _LeadAttendanceReportState extends State<LeadAttendanceReport> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  title('Priya Sharma · TL-2041', size: 15),
+                  title(
+                    '${widget.profile.name} · ${widget.profile.code}',
+                    size: 15,
+                  ),
                   TextRow('Completed shifts', '${completed.length}'),
                   TextRow(
                     'Time in completed shifts',
@@ -506,7 +487,8 @@ class _LeadAttendanceReportState extends State<LeadAttendanceReport> {
                       size: 14,
                     ),
                     TextRow('Check in', _dateTime(context, shift.started)),
-                    Caption(shift.checkIn.description),
+                    if (shift.checkIn case final position?)
+                      Caption(position.description),
                     TextRow(
                       'Check out',
                       shift.ended == null
@@ -514,8 +496,6 @@ class _LeadAttendanceReportState extends State<LeadAttendanceReport> {
                           : _dateTime(context, shift.ended!),
                       divider: true,
                     ),
-                    if (shift.checkOut case final position?)
-                      Caption(position.description),
                     if (!shift.isOpen)
                       TextRow('Time on duty', _duration(shift.duration)),
                   ],
@@ -550,15 +530,16 @@ class _LeadVisitDetail extends StatelessWidget {
               ),
               TextRow(
                 'GPS location',
-                visit.position.description,
+                visit.position?.description ?? '—',
                 divider: true,
               ),
+              TextRow('Status', _statusLabel(visit.status), divider: true),
               const SizedBox(height: 8),
               Text(visit.details),
             ],
           ),
         ),
-        if (visit.selfie case final photo?)
+        if (visit.photoUrl case final url?)
           Panel(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -568,119 +549,134 @@ class _LeadVisitDetail extends StatelessWidget {
                 SizedBox(
                   height: 250,
                   width: double.infinity,
-                  child: Image.memory(photo, fit: BoxFit.contain),
+                  child: Image.network(
+                    url,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) =>
+                        const Center(child: Caption('Photo unavailable')),
+                  ),
                 ),
               ],
             ),
           )
         else
-          const Caption(
-            'The selfie was available in the session when this visit was saved.',
-          ),
+          const Caption('No photo was attached to this visit.'),
       ],
     ),
   );
 }
 
 class EmployeeAttendanceDirectory extends StatelessWidget {
-  const EmployeeAttendanceDirectory({super.key, required this.employees});
-  final List<Employee> employees;
+  const EmployeeAttendanceDirectory({super.key, required this.data});
+  final FieldForceData data;
 
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: pageBar('Employee attendance history'),
     body: PageList(
       children: [
-        const Note(
-          'Employee attendance uses the sample records in this frontend.',
-          icon: Icons.info_outline,
-        ),
-        for (final employee in employees)
+        if (data.employees.isEmpty)
+          const EmptyMessage('No employees are assigned to you.'),
+        for (final employee in data.employees)
           _LinkPanel(
             employee.name,
             Icons.badge_outlined,
             () => openPage<void>(
               context,
-              EmployeeAttendancePage(employee: employee),
+              EmployeeAttendancePage(data: data, employee: employee),
             ),
-            subtitle: employee.id,
+            subtitle: employee.code,
           ),
       ],
     ),
   );
 }
 
-class EmployeeAttendancePage extends StatelessWidget {
-  const EmployeeAttendancePage({super.key, required this.employee});
-  final Employee employee;
+class EmployeeAttendancePage extends StatefulWidget {
+  const EmployeeAttendancePage({
+    super.key,
+    required this.data,
+    required this.employee,
+  });
+  final FieldForceData data;
+  final Person employee;
+
+  @override
+  State<EmployeeAttendancePage> createState() => _EmployeeAttendancePageState();
+}
+
+class _EmployeeAttendancePageState extends State<EmployeeAttendancePage> {
+  late final _history = widget.data.attendanceHistory(widget.employee.id);
 
   @override
   Widget build(BuildContext context) {
-    final history = [
-      (
-        date: 'Wed 2 Dec 2026',
-        state: employee.attendance,
-        checkin: employee.checkIn ?? '—',
-        checkout: '—',
-      ),
-      if (employee.id == 'BDE-10427') ...[
-        (
-          date: 'Mon 30 Nov 2026',
-          state: Attendance.present,
-          checkin: '9:22 AM',
-          checkout: '6:41 PM',
-        ),
-        (
-          date: 'Sat 28 Nov 2026',
-          state: Attendance.late,
-          checkin: '9:51 AM',
-          checkout: '6:35 PM',
-        ),
-        (
-          date: 'Fri 27 Nov 2026',
-          state: Attendance.present,
-          checkin: '9:28 AM',
-          checkout: '6:30 PM',
-        ),
-      ],
-    ];
+    final employee = widget.employee;
     return Scaffold(
       appBar: pageBar('Attendance history'),
-      body: PageList(
-        children: [
-          Panel(
-            child: Row(
-              children: [
-                Initials(employee.initials),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      title(employee.name),
-                      Caption('${employee.id} · Sample attendance'),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          for (final day in history)
+      body: FutureBuilder<List<Map<String, dynamic>>>(
+        future: _history,
+        builder: (context, snapshot) => PageList(
+          children: [
             Panel(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              child: Row(
                 children: [
-                  Row(
-                    children: [
-                      Expanded(child: title(day.date, size: 14)),
-                      StatusPill.attendance(day.state),
-                    ],
+                  Initials(employee.initials),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        title(employee.name),
+                        Caption('${employee.code} · Last 30 days'),
+                      ],
+                    ),
                   ),
-                  TextRow('Check in', day.checkin),
-                  TextRow('Check out', day.checkout, divider: true),
                 ],
               ),
             ),
+            if (snapshot.hasError)
+              EmptyMessage(snapshot.error.toString())
+            else if (!snapshot.hasData)
+              const Center(child: CircularProgressIndicator())
+            else if (snapshot.data!.isEmpty)
+              const EmptyMessage('No attendance records in this period.')
+            else
+              for (final day in snapshot.data!) _AttendanceDay(day),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AttendanceDay extends StatelessWidget {
+  const _AttendanceDay(this.day);
+  final Map<String, dynamic> day;
+
+  @override
+  Widget build(BuildContext context) {
+    final date = DateTime.parse(day['date'] as String);
+    String at(String key) => day[key] is String
+        ? clock(DateTime.parse(day[key] as String).toLocal())
+        : '—';
+    final status = day['status'] as String?;
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: title('${shortDate(date)} ${date.year}', size: 14),
+              ),
+              if (status == 'off' || status == 'holiday')
+                StatusPill(status == 'off' ? 'Day off' : 'Holiday', muted, line)
+              else
+                StatusPill.attendance(AttendanceLabel.parse(status)),
+            ],
+          ),
+          TextRow('Check in', at('check_in')),
+          TextRow('Check out', at('check_out'), divider: true),
         ],
       ),
     );
@@ -723,3 +719,9 @@ String _dateTime(BuildContext context, DateTime date) {
 
 String _duration(Duration time) =>
     '${time.inHours}h ${time.inMinutes.remainder(60)}m';
+
+String _statusLabel(String status) => switch (status) {
+  'draft' => 'Draft',
+  'correction' => 'Correction requested',
+  _ => status[0].toUpperCase() + status.substring(1),
+};

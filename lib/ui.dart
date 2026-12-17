@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import 'models.dart';
@@ -202,6 +204,7 @@ class StatusPill extends StatelessWidget {
     Attendance.late => const StatusPill('Late', yellow, Color(0xFF463418)),
     Attendance.leave => const StatusPill('Leave', lightBlue, Color(0xFF293352)),
     Attendance.absent => const StatusPill('Absent', salmon, Color(0xFF48281E)),
+    Attendance.notIn => const StatusPill('Not in', muted, line),
   };
 
   factory StatusPill.visit(VisitStatus status) => switch (status) {
@@ -232,11 +235,7 @@ class StatusPill extends StatelessWidget {
     ),
   };
 
-  static const mismatch = StatusPill(
-    'Location mismatch',
-    salmon,
-    Color(0xFF48281E),
-  );
+  static const mismatch = StatusPill('Flagged', salmon, Color(0xFF48281E));
   static const submitted = StatusPill('Submitted', green, Color(0xFF163629));
   static const toVerify = StatusPill('To verify', yellow, Color(0xFF463418));
 
@@ -370,10 +369,10 @@ class AttendanceCounts extends StatelessWidget {
   final List<int> counts;
   @override
   Widget build(BuildContext context) {
-    const palette = [green, yellow, lightBlue, salmon];
+    const palette = [green, yellow, lightBlue, salmon, muted];
     return Row(
       children: [
-        for (final status in Attendance.values)
+        for (final status in Attendance.values.take(counts.length))
           Expanded(
             child: Column(
               children: [
@@ -401,6 +400,31 @@ class MapMarker {
   final Color color;
 }
 
+/// Places real coordinates on the schematic map, keeping their relative
+/// positions. One point sits in the middle.
+List<MapMarker> placeMarkers(
+  List<({String label, double lat, double lon, Color color})> points,
+) {
+  if (points.isEmpty) return const [];
+  final lats = points.map((p) => p.lat);
+  final lons = points.map((p) => p.lon);
+  final minLat = lats.reduce(math.min), maxLat = lats.reduce(math.max);
+  final minLon = lons.reduce(math.min), maxLon = lons.reduce(math.max);
+  // At least ~1 km across, so close points don't fly to the edges.
+  final latSpan = math.max(maxLat - minLat, .01);
+  final lonSpan = math.max(maxLon - minLon, .01);
+  final midLat = (minLat + maxLat) / 2, midLon = (minLon + maxLon) / 2;
+  return [
+    for (final p in points)
+      MapMarker(
+        p.label,
+        ((p.lon - midLon) / lonSpan * 1.5).clamp(-.85, .85),
+        (-(p.lat - midLat) / latSpan * 1.5).clamp(-.8, .8),
+        p.color,
+      ),
+  ];
+}
+
 class SchematicMap extends StatelessWidget {
   const SchematicMap({super.key, required this.markers, this.height = 142});
   final List<MapMarker> markers;
@@ -408,9 +432,7 @@ class SchematicMap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Semantics(
-    label:
-        'Sample location map. ' +
-        markers.map((marker) => marker.label).join(', '),
+    label: 'Location map. ' + markers.map((marker) => marker.label).join(', '),
     child: ClipRRect(
       borderRadius: BorderRadius.circular(12),
       child: SizedBox(

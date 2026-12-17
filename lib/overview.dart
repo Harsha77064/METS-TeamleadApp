@@ -22,11 +22,20 @@ class HomePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final me = data.me;
     final pending = data.count(VisitStatus.pending);
-    final unverified = data.employees.length - data.recommendations.length;
+    final unverified = data.monthly.length - data.recommendationsSubmitted;
     final flagged = data.visits
         .where((visit) => visit.needsAttention)
         .firstOrNull;
+    final hour = DateTime.now().hour;
+    final greeting = hour < 12
+        ? 'Good morning'
+        : hour < 17
+        ? 'Good afternoon'
+        : 'Good evening';
+    final visitsTarget = data.teamTarget('eligible_visits');
+    final teamTarget = data.teamTarget('sales') ?? visitsTarget;
     return PageList(
       padding: EdgeInsets.zero,
       children: [
@@ -43,17 +52,18 @@ class HomePage extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Caption('Good afternoon', color: textMain),
-                            title('Priya Sharma', size: 23),
+                            Caption(greeting, color: textMain),
+                            title(me.name, size: 23),
                             const SizedBox(height: 3),
-                            const Caption(
-                              'Team Lead · Hyderabad West',
-                              color: textMain,
-                            ),
+                            Caption('Team Lead · ${me.place}', color: textMain),
                           ],
                         ),
                       ),
-                      const Initials('PS', size: 46, color: Color(0xFF1B284D)),
+                      Initials(
+                        me.initials,
+                        size: 46,
+                        color: const Color(0xFF1B284D),
+                      ),
                     ],
                   ),
                 ),
@@ -65,7 +75,10 @@ class HomePage extends StatelessWidget {
                         Row(
                           children: [
                             Expanded(
-                              child: title('Today · Wed, 2 Dec', size: 14),
+                              child: title(
+                                'Today · ${shortDate(data.day ?? DateTime.now())}',
+                                size: 14,
+                              ),
                             ),
                             StatusPill(
                               '${data.employees.length} in team',
@@ -98,8 +111,10 @@ class HomePage extends StatelessWidget {
           child: ListenableBuilder(
             listenable: fieldWork,
             builder: (context, _) => Panel(
-              onTap: () =>
-                  openPage<void>(context, FieldWorkPage(data: fieldWork)),
+              onTap: () => openPage<void>(
+                context,
+                FieldWorkPage(data: fieldWork, profile: me),
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -143,7 +158,11 @@ class HomePage extends StatelessWidget {
                       OutlinedButton.icon(
                         onPressed: () => openPage<void>(
                           context,
-                          FieldWorkPage(data: fieldWork, openVisits: true),
+                          FieldWorkPage(
+                            data: fieldWork,
+                            profile: me,
+                            openVisits: true,
+                          ),
                         ),
                         icon: const Icon(Icons.pin_drop_outlined, size: 16),
                         label: const Text('My visits'),
@@ -151,7 +170,7 @@ class HomePage extends StatelessWidget {
                       TextButton(
                         onPressed: () => openPage<void>(
                           context,
-                          FieldWorkPage(data: fieldWork),
+                          FieldWorkPage(data: fieldWork, profile: me),
                         ),
                         child: const Text('Attendance & GPS'),
                       ),
@@ -171,9 +190,14 @@ class HomePage extends StatelessWidget {
                   onTap: onReviews,
                   child: _HomeMetric(
                     label: 'Visits today',
-                    value: '12',
-                    suffix: '/ 22 planned',
-                    fraction: 12 / 22,
+                    value: '${data.completedVisits}',
+                    suffix: '/ ${data.scheduledVisits} planned',
+                    fraction: data.scheduledVisits == 0
+                        ? 0
+                        : (data.completedVisits / data.scheduledVisits).clamp(
+                            0,
+                            1,
+                          ),
                   ),
                 ),
               ),
@@ -182,9 +206,11 @@ class HomePage extends StatelessWidget {
                 child: Panel(
                   onTap: onTargets,
                   child: _HomeMetric(
-                    label: 'Team target',
-                    value: '${data.salesPercent}%',
-                    fraction: data.salesPercent / 100,
+                    label: teamTarget == null
+                        ? 'Team target'
+                        : 'Team ${teamTarget.label.toLowerCase()}',
+                    value: '${teamTarget?.percent ?? 0}%',
+                    fraction: teamTarget?.fraction ?? 0,
                   ),
                 ),
               ),
@@ -242,7 +268,7 @@ class HomePage extends StatelessWidget {
                       StatusPill.mismatch,
                       const SizedBox(height: 5),
                       Caption(
-                        '${flagged.employee.name} · photo taken 1.8 km from the outlet',
+                        '${flagged.employee.name} · ${flagged.flags.map((f) => f.message).join(', ')}',
                       ),
                     ],
                   ),
@@ -257,7 +283,10 @@ class HomePage extends StatelessWidget {
                     Row(
                       children: [
                         Expanded(
-                          child: title('November performance', size: 14),
+                          child: title(
+                            '${monthLabel(data.payrollPeriod).split(' ').first} performance',
+                            size: 14,
+                          ),
                         ),
                         unverified == 0
                             ? StatusPill.submitted
@@ -268,7 +297,7 @@ class HomePage extends StatelessWidget {
                     Caption(
                       unverified == 0
                           ? 'All recommendations are submitted'
-                          : '$unverified employees need a payroll recommendation',
+                          : '$unverified ${unverified == 1 ? 'employee needs' : 'employees need'} a payroll recommendation',
                     ),
                   ],
                 ),
@@ -410,6 +439,8 @@ class _TeamPageState extends State<TeamPage> {
               AttendanceCounts(
                 Attendance.values.map(data.attendanceCount).toList(),
               ),
+              if (data.employees.isEmpty && !data.loading)
+                const EmptyMessage('No employees are assigned to your team.'),
               for (final employee in members)
                 EmployeeTile(
                   employee: employee,
@@ -434,7 +465,7 @@ class EmployeeTile extends StatelessWidget {
     required this.trailing,
     required this.onTap,
   });
-  final Employee employee;
+  final Person employee;
   final String subtitle;
   final Widget trailing;
   final VoidCallback onTap;
@@ -467,106 +498,147 @@ class TeamMapPage extends StatelessWidget {
   const TeamMapPage({super.key, required this.data});
   final FieldForceData data;
   @override
-  Widget build(BuildContext context) {
-    final active = data.employees
-        .where((person) => person.attendance.onDuty)
-        .toList();
-    const positions = [(-.68, -.58), (.32, -.31), (-.49, .24), (.66, .56)];
-    return Scaffold(
-      appBar: pageBar('Team map', trailing: const Caption('Updated 12:35 PM')),
-      body: PageList(
-        children: [
-          SchematicMap(
-            height: 255,
-            markers: [
-              for (final (index, employee) in active.indexed)
-                MapMarker(
-                  employee.firstName,
-                  positions[index % 4].$1,
-                  positions[index % 4].$2,
-                  employee.attendance == Attendance.late ? yellow : green,
-                ),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: data,
+    builder: (context, _) {
+      final shown = data.employees.where((e) => e.location != null).toList();
+      final hidden = data.employees.where((e) => e.location == null).toList();
+      final markers = placeMarkers([
+        for (final employee in shown)
+          (
+            label: employee.firstName,
+            lat: employee.location!.latitude,
+            lon: employee.location!.longitude,
+            color: employee.location!.stale
+                ? muted
+                : employee.attendance == Attendance.late
+                ? yellow
+                : green,
+          ),
+      ]);
+      String why(Employee e) => switch (e.attendance) {
+        Attendance.leave => '${e.firstName} is on leave',
+        Attendance.notIn => '${e.firstName} has not checked in',
+        Attendance.absent => '${e.firstName} is absent',
+        _ => '${e.firstName} has checked out',
+      };
+      return Scaffold(
+        appBar: pageBar(
+          'Team map',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (data.updatedAt case final at?)
+                Caption('Updated ${clock(at)}'),
+              IconButton(
+                tooltip: 'Refresh',
+                onPressed: data.loading ? null : data.load,
+                icon: const Icon(Icons.refresh, size: 20),
+              ),
             ],
           ),
-          Panel(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: title('${active.length} employees on duty'),
-                    ),
-                    const StatusPill(
-                      'Sample locations',
-                      green,
-                      Color(0xFF163629),
-                    ),
-                  ],
-                ),
-                for (final employee in active)
-                  InkWell(
-                    onTap: () async {
-                      final review = await openPage<bool>(
-                        context,
-                        EmployeePage(data: data, employee: employee),
-                      );
-                      if (context.mounted && review == true)
-                        Navigator.of(context).pop(employee);
-                    },
-                    child: TextRow(
-                      employee.name,
-                      '${employee.area} · ${employee.updated}',
-                      divider: employee != active.first,
-                    ),
+        ),
+        body: PageList(
+          children: [
+            SchematicMap(height: 255, markers: markers),
+            Panel(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: title(
+                          '${shown.length} ${shown.length == 1 ? 'employee' : 'employees'} on duty',
+                        ),
+                      ),
+                      const StatusPill('Live GPS', green, Color(0xFF163629)),
+                    ],
                   ),
-              ],
-            ),
-          ),
-          const Panel(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'Location not shown',
-                        style: TextStyle(fontWeight: FontWeight.w700),
+                  if (shown.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Caption('Nobody is sharing a location right now.'),
+                    ),
+                  for (final employee in shown)
+                    InkWell(
+                      onTap: () async {
+                        final review = await openPage<bool>(
+                          context,
+                          EmployeePage(data: data, employee: employee),
+                        );
+                        if (context.mounted && review == true)
+                          Navigator.of(context).pop(employee);
+                      },
+                      child: TextRow(
+                        employee.name,
+                        '${employee.area ?? ''} · ${employee.updated}${employee.location!.stale ? ' (stale)' : ''}',
+                        divider: employee != shown.first,
                       ),
                     ),
-                    StatusPill('2', muted, line),
+                ],
+              ),
+            ),
+            if (hidden.isNotEmpty)
+              Panel(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'Location not shown',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        StatusPill('${hidden.length}', muted, line),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Caption('${hidden.map(why).join('. ')}.'),
                   ],
                 ),
-                SizedBox(height: 6),
-                Caption(
-                  'Kiran Rao is on leave. Deepak Varma has not checked in.',
-                ),
-              ],
+              ),
+            const Note(
+              'Location is shared only between check-in and check-out.',
             ),
-          ),
-          const Note(
-            'Location is shared only between check-in and check-out, Mon–Sat 9:00 AM – 7:00 PM.',
-          ),
-        ],
-      ),
-    );
-  }
+          ],
+        ),
+      );
+    },
+  );
 }
 
-class EmployeePage extends StatelessWidget {
+class EmployeePage extends StatefulWidget {
   const EmployeePage({super.key, required this.data, required this.employee});
   final FieldForceData data;
   final Employee employee;
 
   @override
+  State<EmployeePage> createState() => _EmployeePageState();
+}
+
+class _EmployeePageState extends State<EmployeePage> {
+  late final _history = widget.data.attendanceHistory(
+    widget.employee.id,
+    from: DateTime.now().subtract(const Duration(days: 10)),
+  );
+
+  @override
   Widget build(BuildContext context) {
-    final visits = data.visits.where(
-      (visit) => visit.employee == employee && visit.id != 'FV-2203',
-    );
+    final data = widget.data;
+    final employee = widget.employee;
+    final today = DateTime.now();
+    final visits = data.visits
+        .where(
+          (visit) =>
+              visit.employee.id == employee.id &&
+              DateUtils.isSameDay(visit.createdAt, today),
+        )
+        .toList();
     final pending = data.count(VisitStatus.pending, employee: employee);
-    final hasLocation = employee.attendance.onDuty;
-    final isRavi = employee.id == 'BDE-10427';
+    final location = employee.location;
     return Scaffold(
       appBar: pageBar(
         employee.name,
@@ -587,7 +659,9 @@ class EmployeePage extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           title('Market Executive', size: 14),
-                          Caption('${employee.id} · Hyderabad West'),
+                          Caption(
+                            '${employee.code} · ${employee.area ?? data.me.place}',
+                          ),
                         ],
                       ),
                     ),
@@ -596,21 +670,21 @@ class EmployeePage extends StatelessWidget {
                 const SizedBox(height: 5),
                 TextRow(
                   'Checked in',
-                  hasLocation
-                      ? '${employee.checkIn} · selfie verified'
-                      : employee.summary,
+                  employee.checkIn == null
+                      ? employee.summary
+                      : '${employee.checkIn} · selfie verified',
                 ),
                 TextRow(
                   'Last location',
-                  hasLocation
-                      ? '${employee.area} · ${employee.updated}'
-                      : 'Location not shared',
+                  location == null
+                      ? 'Location not shared'
+                      : '${location.coordinates} · ${employee.updated}',
                   divider: true,
                 ),
               ],
             ),
           ),
-          if (hasLocation)
+          if (location != null)
             SchematicMap(
               height: 110,
               markers: [
@@ -618,7 +692,7 @@ class EmployeePage extends StatelessWidget {
                   '${employee.firstName} · ${employee.updated}',
                   .05,
                   .05,
-                  green,
+                  location.stale ? muted : green,
                 ),
               ],
             ),
@@ -635,7 +709,7 @@ class EmployeePage extends StatelessWidget {
                 if (visits.isEmpty)
                   const Padding(
                     padding: EdgeInsets.only(top: 8),
-                    child: Caption('No visit records on this screen.'),
+                    child: Caption('No visits submitted today.'),
                   ),
                 for (final visit in visits)
                   InkWell(
@@ -659,7 +733,9 @@ class EmployeePage extends StatelessWidget {
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
-                                Caption('${visit.start} · ${visit.area}'),
+                                Caption(
+                                  '${visit.start}${visit.area == null ? '' : ' · ${visit.area}'}',
+                                ),
                               ],
                             ),
                           ),
@@ -675,14 +751,21 @@ class EmployeePage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                title('December target', size: 14),
-                ProgressMetric(
-                  'Sales value',
-                  '₹${employee.sales}L / ₹5L',
-                  employee.salesProgress,
+                title(
+                  '${monthLabel(data.targetPeriod).split(' ').first} target',
+                  size: 14,
                 ),
-                if (isRavi)
-                  const ProgressMetric('Field visits', '58 / 120', 58 / 120),
+                if (employee.targets.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 8),
+                    child: Caption('No targets set for this month.'),
+                  ),
+                for (final target in employee.targets)
+                  ProgressMetric(
+                    target.label,
+                    target.progressText,
+                    target.fraction,
+                  ),
               ],
             ),
           ),
@@ -691,32 +774,49 @@ class EmployeePage extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 title('Recent attendance', size: 14),
-                if (isRavi) ...[
-                  const _HistoryRow(
-                    'Mon 30 Nov',
-                    '9:22 AM – 6:41 PM',
-                    Attendance.present,
-                  ),
-                  const _HistoryRow(
-                    'Sat 28 Nov',
-                    '9:51 AM – 6:35 PM',
-                    Attendance.late,
-                  ),
-                  const _HistoryRow(
-                    'Fri 27 Nov',
-                    '9:28 AM – 6:30 PM',
-                    Attendance.present,
-                  ),
-                ] else
-                  _HistoryRow(
-                    'Wed 2 Dec',
-                    employee.summary,
-                    employee.attendance,
-                  ),
+                FutureBuilder<List<Map<String, dynamic>>>(
+                  future: _history,
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Caption(snapshot.error.toString()),
+                      );
+                    }
+                    if (!snapshot.hasData) {
+                      return const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: LinearProgressIndicator(),
+                      );
+                    }
+                    final days = snapshot.data!
+                        .where(
+                          (d) =>
+                              d['status'] != 'off' && d['status'] != 'holiday',
+                        )
+                        .take(3);
+                    if (days.isEmpty) {
+                      return const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Caption('No recent attendance.'),
+                      );
+                    }
+                    return Column(
+                      children: [
+                        for (final day in days)
+                          _HistoryRow(
+                            shortDate(DateTime.parse(day['date'] as String)),
+                            _shiftTimes(day),
+                            AttendanceLabel.parse(day['status'] as String?),
+                          ),
+                      ],
+                    );
+                  },
+                ),
                 TextButton(
                   onPressed: () => openPage<void>(
                     context,
-                    EmployeeAttendancePage(employee: employee),
+                    EmployeeAttendancePage(data: data, employee: employee),
                   ),
                   child: const Text('View attendance history'),
                 ),
@@ -733,6 +833,17 @@ class EmployeePage extends StatelessWidget {
       ),
     );
   }
+}
+
+String _shiftTimes(Map<String, dynamic> day) {
+  String? at(String key) => day[key] is String
+      ? clock(DateTime.parse(day[key] as String).toLocal())
+      : null;
+  final checkIn = at('check_in');
+  if (checkIn == null) {
+    return AttendanceLabel.parse(day['status'] as String?).label;
+  }
+  return '$checkIn – ${at('check_out') ?? 'in progress'}';
 }
 
 class _HistoryRow extends StatelessWidget {
@@ -785,11 +896,11 @@ class ProfilePage extends StatelessWidget {
         color: surface,
         child: Column(
           children: [
-            const Initials('PS', size: 68, color: blue),
+            Initials(data.me.initials, size: 68, color: blue),
             const SizedBox(height: 10),
-            title('Priya Sharma', size: 22),
+            title(data.me.name, size: 22),
             const SizedBox(height: 5),
-            const Caption('Team Lead · TL-2041'),
+            Caption('Team Lead · ${data.me.code}'),
           ],
         ),
       ),
@@ -800,13 +911,13 @@ class ProfilePage extends StatelessWidget {
             Panel(
               child: Column(
                 children: [
-                  const TextRow('Territory', 'Hyderabad West'),
+                  TextRow('Territory', data.me.territory ?? '—'),
                   TextRow(
                     'Team',
-                    '${data.employees.length} employees',
+                    '${data.me.place} · ${data.employees.length} employees',
                     divider: true,
                   ),
-                  const TextRow('Mobile', '+91 98XXX XX118', divider: true),
+                  TextRow('Mobile', data.me.mobile ?? '—', divider: true),
                 ],
               ),
             ),
